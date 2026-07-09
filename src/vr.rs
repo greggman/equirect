@@ -72,16 +72,19 @@ fn full_quat_from_head(pose: &xr::Posef) -> glam::Quat {
     glam::Quat::from_xyzw(q.x, q.y, q.z, q.w)
 }
 
-/// Build an XR pose for a video layer given a base orientation.
-/// Position is placed `dist` metres ahead along the horizontal forward of `orient`
-/// at `height` metres above the stage floor; the layer orientation is `orient` itself.
-fn oriented_pose(dist: f32, height: f32, orient: glam::Quat) -> xr::Posef {
-    // Use only the horizontal component of the forward vector for positioning so
-    // that looking up/down doesn't float the quad above or below eye level.
+/// Build an XR pose for a video layer.
+///
+/// Think of the plane as sitting at the end of a rigid pole attached to the
+/// user's head at the moment they set the base orientation.  `anchor` is that
+/// head position; `orient` is that head orientation; the plane hangs `dist`
+/// metres away along the full 3-D forward of `orient` (not the horizontal
+/// projection), so gripping while looking up leaves the plane above eye level
+/// and gripping while looking down leaves it below.
+fn oriented_pose(anchor: glam::Vec3, dist: f32, orient: glam::Quat) -> xr::Posef {
     let fwd = orient * glam::Vec3::NEG_Z;
-    let horiz = glam::Vec2::new(fwd.x, fwd.z).normalize_or(glam::Vec2::new(0.0, -1.0));
+    let pos = anchor + fwd * dist;
     xr::Posef {
-        position: xr::Vector3f { x: horiz.x * dist, y: height, z: horiz.y * dist },
+        position:    xr::Vector3f { x: pos.x, y: pos.y, z: pos.z },
         orientation: xr::Quaternionf { x: orient.x, y: orient.y, z: orient.z, w: orient.w },
     }
 }
@@ -282,6 +285,8 @@ pub struct VrContext {
     frame_count: u64,
     prev_menu_pressed: bool,
     prev_grip_pressed: bool,
+    prev_left_grip:    bool,
+    prev_right_grip:   bool,
     last_seek_time: Option<std::time::Instant>,
     /// Base orientation applied to all video layers.
     /// At startup this is a yaw-only rotation so the video faces the user
@@ -289,6 +294,10 @@ pub struct VrContext {
     /// After a grip press it is the full head orientation so the video is
     /// locked exactly to where the user was pointing.
     base_orientation: glam::Quat,
+    /// Head position captured at the same time as `base_orientation`.  Used
+    /// as the anchor for `oriented_pose` so the video plane hangs from the
+    /// user's head rather than floating at a fixed absolute height.
+    base_head_pos: glam::Vec3,
     orientation_initialized: bool,
     // Input — NOT ManuallyDrop; dropped explicitly in Drop before the session.
     xr_input: Option<XrInput>,
@@ -514,8 +523,11 @@ impl VrContext {
             frame_count: 0,
             prev_menu_pressed: false,
             prev_grip_pressed: false,
+            prev_left_grip:    false,
+            prev_right_grip:   false,
             last_seek_time: None,
             base_orientation: glam::Quat::IDENTITY,
+            base_head_pos: glam::Vec3::new(0.0, 1.6, 0.0), // overwritten on first frame
             orientation_initialized: false,
             xr_input,
         })
@@ -648,17 +660,33 @@ impl VrContext {
         // regardless of any pitch the headset had while being put on.
         if !self.orientation_initialized {
             self.base_orientation = yaw_quat_from_head(&views[0].pose);
+            let hp = views[0].pose.position;
+            self.base_head_pos = glam::Vec3::new(hp.x, hp.y, hp.z);
             self.orientation_initialized = true;
             vprintln!("XR: base orientation initialised (yaw-only)");
         }
 
         // Edge-detect grip press — either controller resets the base orientation
         // to the full head orientation (including pitch).
-        let any_grip_now = controllers.iter().flatten().any(|c| c.grip_pressed);
+        let left_grip  = controllers[0].as_ref().map(|c| c.grip_pressed).unwrap_or(false);
+        let right_grip = controllers[1].as_ref().map(|c| c.grip_pressed).unwrap_or(false);
+        let any_grip_now = left_grip || right_grip;
         let grip_just_pressed = any_grip_now && !self.prev_grip_pressed;
+        // Log every transition of either hand's grip so we can see which hand
+        // is firing and which isn't when the reset behaves inconsistently.
+        if left_grip != self.prev_left_grip || right_grip != self.prev_right_grip {
+            vprintln!(
+                "XR: grip left={} right={} (prev_any={})",
+                left_grip, right_grip, self.prev_grip_pressed,
+            );
+        }
+        self.prev_left_grip    = left_grip;
+        self.prev_right_grip   = right_grip;
         self.prev_grip_pressed = any_grip_now;
         if grip_just_pressed {
             self.base_orientation = full_quat_from_head(&views[0].pose);
+            let hp = views[0].pose.position;
+            self.base_head_pos = glam::Vec3::new(hp.x, hp.y, hp.z);
             vprintln!("XR: base orientation reset (full)");
         }
 
@@ -889,7 +917,7 @@ impl VrContext {
                             .space(stage)
                             .eye_visibility(eye_vis)
                             .sub_image(sub)
-                            .pose(oriented_pose(2.5, 1.0, self.base_orientation))
+                            .pose(oriented_pose(self.base_head_pos, 2.5, self.base_orientation))
                             .size(xr::Extent2Df {
                                 width:  w * zoom,
                                 height: h * zoom,
@@ -902,7 +930,7 @@ impl VrContext {
                             .space(stage)
                             .eye_visibility(eye_vis)
                             .sub_image(sub)
-                            .pose(oriented_pose(0.0, 1.0, self.base_orientation))
+                            .pose(oriented_pose(self.base_head_pos, 0.0, self.base_orientation))
                             .radius(radius)
                             .central_angle(central_angle)
                             .aspect_ratio(disp_aspect);
@@ -916,7 +944,7 @@ impl VrContext {
                             .space(stage)
                             .eye_visibility(eye_vis)
                             .sub_image(sub)
-                            .pose(oriented_pose(0.0, 0.0, self.base_orientation))
+                            .pose(oriented_pose(self.base_head_pos, 0.0, self.base_orientation))
                             .radius(0.0)
                             .central_horizontal_angle(ch)
                             .upper_vertical_angle(vu)
@@ -931,7 +959,7 @@ impl VrContext {
                             .space(stage)
                             .eye_visibility(eye_vis)
                             .sub_image(sub)
-                            .pose(oriented_pose(0.0, 0.0, self.base_orientation))
+                            .pose(oriented_pose(self.base_head_pos, 0.0, self.base_orientation))
                             .radius(0.0)
                             .central_horizontal_angle(ch)
                             .upper_vertical_angle(vu)
