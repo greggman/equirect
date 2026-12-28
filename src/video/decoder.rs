@@ -321,6 +321,8 @@ struct D3d11VpState {
     /// Keep the shared BGRA texture alive; its memory is also held by Vulkan.
     _bgra_tex:     windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
     d3d_context:   windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext,
+    /// Whether the decode path (hardware/software) has been logged yet.
+    logged_decode_path: std::cell::Cell<bool>,
 }
 
 impl D3d11VpState {
@@ -415,6 +417,7 @@ impl D3d11VpState {
                 output_view,
                 _bgra_tex: bgra_tex,
                 d3d_context: context.clone(),
+                logged_decode_path: std::cell::Cell::new(false),
             }, handle_raw))
         }
     }
@@ -446,9 +449,18 @@ impl D3d11VpState {
             let array_slice = dxgi_buf.GetSubresourceIndex()
                 .map_err(|e| anyhow!("GetSubresourceIndex: {e}"))?;
 
-            // Input view for the NV12 decode output surface.
+            // MF falls back to software decode silently.  Only a hardware decoder
+            // outputs textures that were created with the DECODER bind flag.
+            if !self.logged_decode_path.replace(true) {
+                let mut desc = D3D11_TEXTURE2D_DESC::default();
+                nv12_tex.GetDesc(&mut desc);
+                let hw = desc.BindFlags & D3D11_BIND_DECODER.0 as u32 != 0;
+                vprintln!("Video: decoding in {}", if hw { "HARDWARE" } else { "SOFTWARE" });
+            }
+
+            // Input view for the NV12/P010 decode output surface.
             let in_view_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
-                FourCC: 0, // implied from texture format (NV12)
+                FourCC: 0, // implied from texture format
                 ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
                 Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
                     Texture2D: D3D11_TEX2D_VPIV {
@@ -467,7 +479,7 @@ impl D3d11VpState {
             let input_view = input_view_opt.unwrap();
 
             // Blit NV12 → shared BGRA (GPU-only, ~0.1 ms).
-            let stream = D3D11_VIDEO_PROCESSOR_STREAM {
+            let mut stream = D3D11_VIDEO_PROCESSOR_STREAM {
                 Enable: windows::core::BOOL(1),
                 OutputIndex: 0,
                 InputFrameOrField: 0,
@@ -480,12 +492,16 @@ impl D3d11VpState {
                 pInputSurfaceRight:   std::mem::ManuallyDrop::new(None),
                 ppFutureSurfacesRight: std::ptr::null_mut(),
             };
-            self.video_context.VideoProcessorBlt(
+            let blt = self.video_context.VideoProcessorBlt(
                 &self.processor,
                 &self.output_view,
                 0,
-                &[stream],
-            ).map_err(|e| anyhow!("VideoProcessorBlt: {e}"))?;
+                std::slice::from_ref(&stream),
+            );
+            // The struct holds the view in a ManuallyDrop; release it or every
+            // frame leaks a view that keeps its decoder texture alive.
+            std::mem::ManuallyDrop::drop(&mut stream.pInputSurface);
+            blt.map_err(|e| anyhow!("VideoProcessorBlt: {e}"))?;
 
             // Flush: submit commands to GPU so Vulkan can read the result.
             self.d3d_context.Flush();
@@ -500,6 +516,9 @@ impl D3d11VpState {
 enum DecodeFmt {
     Bgra,
     Nv12,
+    /// 10-bit 4:2:0.  Only requested when the D3D11 video processor is available
+    /// to convert it; there is no CPU path for this format.
+    P010,
     Yuy2,
 }
 
@@ -611,6 +630,7 @@ fn open_and_decode(
         first_video: u32,
         all_streams: u32,
         d3d_mgr: Option<&windows::Win32::Media::MediaFoundation::IMFDXGIDeviceManager>,
+        allow_p010: bool,
     ) -> Result<(IMFSourceReader, DecodeFmt, u32, u32, u64)> {
         use windows::Win32::Media::MediaFoundation::*;
         unsafe {
@@ -622,7 +642,7 @@ fn open_and_decode(
 
             if let Some(mgr) = d3d_mgr {
                 attrs.SetUnknown(&MF_SOURCE_READER_D3D_MANAGER, mgr).ok();
-                vprintln!("Video: D3D11 device manager attached (hardware decode enabled)");
+                vprintln!("Video: D3D11 device manager attached");
             } else {
                 vprintln!("Video: D3D11 device manager unavailable, falling back to software decode");
             }
@@ -666,7 +686,16 @@ fn open_and_decode(
             let fps = if fps_num >> 32 > 0 { (fps_num >> 32) as f64 / (fps_num & 0xFFFF_FFFF).max(1) as f64 } else { 0.0 };
             vprintln!("Video native: {native_w}×{native_h}  codec={codec_name}  fps={fps:.3}");
 
-            let fmt = try_set_output_format(&reader, first_video, native_w, native_h)?;
+            // HEVC Main10 and VP9 profile 2 are 10-bit; both report profile 2.
+            // Hardware decoders only output these as P010.  Asking for NV12
+            // makes MF silently fall back to its (very slow) software decoder.
+            let profile = native_type.GetUINT32(&MF_MT_VIDEO_PROFILE).unwrap_or(0);
+            let is_10bit = profile == 2
+                && (codec_name.starts_with("HEV") || codec_name.starts_with("VP9"));
+            vprintln!("Video: profile={profile} 10-bit={is_10bit}");
+            let prefer_p010 = is_10bit && allow_p010 && d3d_mgr.is_some();
+
+            let fmt = try_set_output_format(&reader, first_video, prefer_p010)?;
 
             let out_type: IMFMediaType = reader
                 .GetCurrentMediaType(first_video)
@@ -690,9 +719,10 @@ fn open_and_decode(
     let d3d_mgr_ref = d3d.as_ref().map(|(mgr, _, _)| mgr);
 
     // ── first open: send init message ────────────────────────────────────────
-    let (reader, fmt, width, height, duration_us) =
+    let mut allow_p010 = true;
+    let (mut reader, mut fmt, width, height, duration_us) =
         match open_reader(url, &source, &MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
-                          FIRST_VIDEO, ALL_STREAMS, d3d_mgr_ref) {
+                          FIRST_VIDEO, ALL_STREAMS, d3d_mgr_ref, allow_p010) {
             Ok(r) => r,
             Err(e) => {
                 let _ = init_tx.send(Err(e));
@@ -700,8 +730,8 @@ fn open_and_decode(
             }
         };
 
-    // Set up GPU NV12→BGRA video processor if D3D11 is available and decode is NV12.
-    let vp = if fmt == DecodeFmt::Nv12 {
+    // Set up GPU YUV→BGRA video processor if D3D11 is available and decode is NV12/P010.
+    let vp = if matches!(fmt, DecodeFmt::Nv12 | DecodeFmt::P010) {
         if let Some((_, ref dev, ref ctx)) = d3d {
             match D3d11VpState::new(dev, ctx, width, height) {
                 Ok((vp, handle)) => {
@@ -710,7 +740,22 @@ fn open_and_decode(
                 }
                 Err(e) => {
                     eprintln!("Video: D3D11VP setup failed ({e}), using CPU path");
-                    let _ = init_tx.send(Ok((width, height, duration_us, true, None)));
+                    // The CPU path can't read P010, so reopen without it.
+                    if fmt == DecodeFmt::P010 {
+                        allow_p010 = false;
+                        match open_reader(url, &source, &MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
+                                          FIRST_VIDEO, ALL_STREAMS, d3d_mgr_ref, allow_p010) {
+                            Ok((new_reader, new_fmt, _, _, _)) => {
+                                reader = new_reader;
+                                fmt    = new_fmt;
+                            }
+                            Err(e) => {
+                                let _ = init_tx.send(Err(e));
+                                return Ok(());
+                            }
+                        }
+                    }
+                    let _ = init_tx.send(Ok((width, height, duration_us, fmt == DecodeFmt::Nv12, None)));
                     None
                 }
             }
@@ -723,9 +768,7 @@ fn open_and_decode(
         None
     };
 
-    // The reader is replaced on each loop iteration (reopen instead of seek at EOF).
-    let mut reader = reader;
-    let mut fmt    = fmt;
+    // `reader` is replaced on each loop iteration (reopen instead of seek at EOF).
 
     // ── decode loop ────────────────────────────────────────────────────────
     let mut wall_start: Option<Instant> = None;
@@ -844,7 +887,7 @@ fn open_and_decode(
                 0
             };
             match open_reader(url, &source, &MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
-                             FIRST_VIDEO, ALL_STREAMS, d3d_mgr_ref) {
+                             FIRST_VIDEO, ALL_STREAMS, d3d_mgr_ref, allow_p010) {
                 Ok((new_reader, new_fmt, _, _, _)) => {
                     reader = new_reader;
                     fmt    = new_fmt;
@@ -878,7 +921,7 @@ fn open_and_decode(
                     0
                 };
                 match open_reader(url, &source, &MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
-                                 FIRST_VIDEO, ALL_STREAMS, d3d_mgr_ref) {
+                                 FIRST_VIDEO, ALL_STREAMS, d3d_mgr_ref, allow_p010) {
                     Ok((new_reader, new_fmt, _, _, _)) => {
                         reader = new_reader;
                         fmt    = new_fmt;
@@ -998,12 +1041,14 @@ fn open_and_decode(
         // BGRA/YUY2: CPU converts to BGRA (only reached on HW-decode fallback).
         let t_extr0 = Instant::now();
         let frame = match fmt {
-            DecodeFmt::Nv12 => {
+            DecodeFmt::Nv12 | DecodeFmt::P010 => {
                 if let Some(ref vp) = vp {
                     match vp.process_frame(&sample) {
                         Ok(()) => VideoFrame { data: vec![], format: VideoFormat::GpuReady },
                         Err(e) => return Err(e),
                     }
+                } else if fmt == DecodeFmt::P010 {
+                    return Err(anyhow!("P010 output requires the D3D11 video processor"));
                 } else {
                     match extract_nv12_raw(&sample, height as usize) {
                         Ok(f) => f,
@@ -1051,14 +1096,14 @@ fn open_and_decode(
 fn try_set_output_format(
     reader: &windows::Win32::Media::MediaFoundation::IMFSourceReader,
     stream: u32,
-    _native_w: u32,
-    _native_h: u32,
+    prefer_p010: bool,
 ) -> Result<DecodeFmt> {
     use windows::Win32::Media::MediaFoundation::*;
 
     // NV12 first: hardware decoders output it natively (no CPU conversion).
     // BGRA/YUY2 are fallbacks for software-only or exotic codecs.
     let candidates: &[(*const windows::core::GUID, DecodeFmt)] = &[
+        (&MFVideoFormat_P010,   DecodeFmt::P010), // skipped unless prefer_p010
         (&MFVideoFormat_NV12,   DecodeFmt::Nv12),
         (&MFVideoFormat_ARGB32, DecodeFmt::Bgra),
         (&MFVideoFormat_RGB32,  DecodeFmt::Bgra),
@@ -1066,6 +1111,9 @@ fn try_set_output_format(
     ];
 
     for &(subtype_ptr, decode_fmt) in candidates {
+        if decode_fmt == DecodeFmt::P010 && !prefer_p010 {
+            continue;
+        }
         let ok = unsafe {
             let out_type: IMFMediaType =
                 MFCreateMediaType().map_err(|e| anyhow!("MFCreateMediaType: {e}"))?;
@@ -1078,7 +1126,7 @@ fn try_set_output_format(
         }
     }
 
-    Err(anyhow!("No supported output format (tried ARGB32, RGB32, NV12, YUY2)"))
+    Err(anyhow!("No supported output format (tried P010 if 10-bit, NV12, ARGB32, RGB32, YUY2)"))
 }
 
 // ── frame extraction helpers ──────────────────────────────────────────────
