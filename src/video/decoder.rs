@@ -376,6 +376,42 @@ fn av1_is_10bit(media_type: &windows::Win32::Media::MediaFoundation::IMFMediaTyp
 
 // ── D3D11 video-processor state ────────────────────────────────────────────
 
+/// How the YUV values of a video map to RGB.
+#[derive(Clone, Copy, Debug)]
+struct YuvColor {
+    /// Luma uses 0–255 instead of 16–235.
+    full_range: bool,
+    /// BT.709 matrix instead of BT.601.
+    bt709: bool,
+}
+
+/// Read the colour description of the video stream.  What the decoder outputs wins
+/// over what the file says; unlabelled video is taken as limited range, BT.601 for
+/// SD and BT.709 for anything larger.
+unsafe fn query_yuv_color(
+    reader: &windows::Win32::Media::MediaFoundation::IMFSourceReader,
+    stream: u32,
+    height: u32,
+) -> YuvColor {
+    use windows::Win32::Media::MediaFoundation::*;
+    let types = unsafe {
+        [reader.GetCurrentMediaType(stream).ok(), reader.GetNativeMediaType(stream, 0).ok()]
+    };
+    let get = |key| {
+        types.iter().flatten()
+            .filter_map(|t| unsafe { t.GetUINT32(key) }.ok())
+            .find(|&v| v != 0) // 0 = unknown
+    };
+    let range  = get(&MF_MT_VIDEO_NOMINAL_RANGE);
+    let matrix = get(&MF_MT_YUV_MATRIX);
+    let color = YuvColor {
+        full_range: range == Some(MFNominalRange_0_255.0 as u32),
+        bt709: matrix.map_or(height >= 720, |m| m != MFVideoTransferMatrix_BT601.0 as u32),
+    };
+    vprintln!("Video: range={range:?} matrix={matrix:?} → {color:?}");
+    color
+}
+
 /// GPU-side NV12→BGRA converter using the D3D11 Video Processor API.
 ///
 /// One of these is created per decode session (after dimensions are known).
@@ -408,6 +444,7 @@ impl D3d11VpState {
         context: &windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext,
         width: u32,
         height: u32,
+        color: YuvColor,
         can_decode: Option<bool>,
     ) -> Result<(Self, Vec<OwnedHandle>)> {
         use windows::Win32::Graphics::Direct3D11::*;
@@ -438,6 +475,16 @@ impl D3d11VpState {
 
             let processor = video_device.CreateVideoProcessor(&enumerator, 0)
                 .map_err(|e| anyhow!("CreateVideoProcessor: {e}"))?;
+
+            // Without these the driver may output RGB as 16–235, which looks washed out.
+            // Bits: 1 = RGB is 16–235, 2 = BT.709, 4–5 = nominal range (1: 16–235, 2: 0–255).
+            let nominal = |full: bool| if full { 2 << 4 } else { 1 << 4 };
+            let input  = D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
+                _bitfield: (color.bt709 as u32) << 2 | nominal(color.full_range),
+            };
+            let output = D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: nominal(true) };
+            video_context.VideoProcessorSetStreamColorSpace(&processor, 0, &input);
+            video_context.VideoProcessorSetOutputColorSpace(&processor, &output);
 
             // Shared BGRA output textures (D3D11 + Vulkan share via NT handle).
             let bgra_desc = D3D11_TEXTURE2D_DESC {
@@ -908,7 +955,8 @@ fn open_and_decode(
     // Set up GPU YUV→BGRA video processor if D3D11 is available and decode is NV12/P010.
     let vp = if matches!(fmt, DecodeFmt::Nv12 | DecodeFmt::P010) {
         if let Some((_, ref dev, ref ctx)) = d3d {
-            match D3d11VpState::new(dev, ctx, width, height, can_decode) {
+            let color = unsafe { query_yuv_color(&reader, FIRST_VIDEO, height) };
+            match D3d11VpState::new(dev, ctx, width, height, color, can_decode) {
                 Ok((vp, handles)) => {
                     let _ = init_tx.send(Ok((width, height, duration_us, false, Some(handles))));
                     Some(vp)
