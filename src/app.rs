@@ -320,9 +320,9 @@ impl ApplicationHandler for App {
                 }
                 Ok(decoder) => {
                     self.control_bar_state.error = None;
-                    let tex = decoder.gpu_bgra_handle
+                    let tex = decoder.gpu_bgra_handles.as_deref()
                         .and_then(|h| VideoTexture::new_gpu(
-                            &renderer.device, &renderer.instance, &renderer.adapter,
+                            &renderer.device, &renderer.queue, &renderer.instance, &renderer.adapter,
                             decoder.width, decoder.height, h,
                         ))
                         .unwrap_or_else(|| VideoTexture::new(
@@ -449,9 +449,12 @@ impl ApplicationHandler for App {
             }
         }
 
-        if let (Some(decoder), Some(texture)) = (&self.video_decoder, &self.video_texture) {
+        if let (Some(decoder), Some(texture)) = (&self.video_decoder, &mut self.video_texture) {
+            // Runs the callbacks that return shared textures to the decoder, even
+            // when nothing is being submitted (e.g. the headset is idle).
+            renderer.device.poll(wgpu::PollType::Poll).ok();
             if let Some(frame) = decoder.take_frame() {
-                texture.upload(&renderer.queue, &frame);
+                texture.upload(&renderer.device, &renderer.queue, frame);
                 if let Some(vr_rend) = &mut self.video_renderer {
                     vr_rend.set_texture(&renderer.device, texture);
                 }
@@ -657,9 +660,9 @@ impl ApplicationHandler for App {
                     }
                     Ok(decoder) => {
                         self.control_bar_state.error = None;
-                        let tex = decoder.gpu_bgra_handle
+                        let tex = decoder.gpu_bgra_handles.as_deref()
                             .and_then(|h| VideoTexture::new_gpu(
-                                &renderer.device, &renderer.instance, &renderer.adapter,
+                                &renderer.device, &renderer.queue, &renderer.instance, &renderer.adapter,
                                 decoder.width, decoder.height, h,
                             ))
                             .unwrap_or_else(|| VideoTexture::new(
@@ -814,9 +817,9 @@ impl ApplicationHandler for App {
                         }
                         Ok(decoder) => {
                             self.control_bar_state.error = None;
-                            let tex = decoder.gpu_bgra_handle
+                            let tex = decoder.gpu_bgra_handles.as_deref()
                                 .and_then(|h| VideoTexture::new_gpu(
-                                    &renderer.device, &renderer.instance, &renderer.adapter,
+                                    &renderer.device, &renderer.queue, &renderer.instance, &renderer.adapter,
                                     decoder.width, decoder.height, h,
                                 ))
                                 .unwrap_or_else(|| VideoTexture::new(

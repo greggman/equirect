@@ -1,5 +1,6 @@
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use crate::vprintln;
+use std::os::windows::io::{FromRawHandle as _, OwnedHandle};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -8,8 +9,27 @@ use anyhow::{anyhow, Result};
 // Speed table (must match ui::control_bar::SPEEDS).
 const SPEEDS: [f32; 5] = [1.0, 2.0 / 3.0, 0.5, 1.0 / 3.0, 0.25];
 
+/// Number of shared BGRA textures: one being displayed, one ready to display
+/// (or still being read by Vulkan), and one being written by the decoder.
+const GPU_BUFFERS: usize = 3;
+
+/// Exclusive use of one of the shared GPU textures.  Only its holder may read or
+/// write that texture; dropping it makes the texture available to the decoder
+/// again.  Whoever read the texture must keep this until the GPU is done.
+#[derive(Debug)]
+pub struct GpuSlot {
+    pub index: usize,
+    free: Arc<Mutex<Vec<usize>>>,
+}
+
+impl Drop for GpuSlot {
+    fn drop(&mut self) {
+        self.free.lock().unwrap().push(self.index);
+    }
+}
+
 /// Pixel format carried by a `VideoFrame`.
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Debug)]
 pub enum VideoFormat {
     /// Tightly packed BGRA, `width × height × 4` bytes.
     Bgra,
@@ -20,13 +40,12 @@ pub enum VideoFormat {
     ///               `display_height × stride` when the codec pads height to a
     ///               block boundary (e.g. H.264 pads 1080 → 1088).
     Nv12 { stride: usize, uv_offset: usize },
-    /// Frame is already on GPU (D3D11VP wrote to the shared BGRA texture).
-    /// `data` is empty; the wgpu texture is updated by the decoder thread.
-    GpuReady,
+    /// Frame is already on the GPU, completely written, in the shared BGRA
+    /// texture that the slot identifies.  `data` is empty.
+    GpuReady(GpuSlot),
 }
 
 /// A decoded video frame.
-#[derive(Clone)]
 pub struct VideoFrame {
     pub data:   Vec<u8>,
     pub format: VideoFormat,
@@ -59,9 +78,10 @@ pub struct VideoDecoder {
     pub audio_flush_gen: Arc<AtomicU64>,
     pub width: u32,
     pub height: u32,
-    /// NT handle (as isize) for the D3D11-shared BGRA output texture, or None
-    /// if the GPU path is unavailable.  Import into Vulkan via `VideoTexture::new_gpu`.
-    pub gpu_bgra_handle: Option<isize>,
+    /// NT handles for the D3D11-shared BGRA output textures, indexed by
+    /// `GpuSlot::index`, or None if the GPU path is unavailable.  Import into
+    /// Vulkan via `VideoTexture::new_gpu`.
+    pub gpu_bgra_handles: Option<Vec<OwnedHandle>>,
     /// Set to `true` to signal both decode threads to exit.
     stop: Arc<AtomicBool>,
     thread: Option<thread::JoinHandle<()>>,
@@ -86,8 +106,8 @@ impl Drop for VideoDecoder {
 impl VideoDecoder {
     pub fn open(source: String) -> Result<Self> {
 
-        // init message: (width, height, duration_us, is_nv12, gpu_bgra_handle_raw)
-        let (init_tx, init_rx) = std::sync::mpsc::channel::<Result<(u32, u32, u64, bool, Option<isize>)>>();
+        // init message: (width, height, duration_us, is_nv12, gpu_bgra_handles)
+        let (init_tx, init_rx) = std::sync::mpsc::channel::<Result<(u32, u32, u64, bool, Option<Vec<OwnedHandle>>)>>();
         let latest: Arc<Mutex<Option<VideoFrame>>> = Arc::new(Mutex::new(None));
         let latest_clone = Arc::clone(&latest);
         let current_pts_us  = Arc::new(AtomicU64::new(0));
@@ -148,7 +168,7 @@ impl VideoDecoder {
                 )
             })?;
 
-        let (width, height, duration_us, is_nv12, gpu_bgra_handle) = init_rx
+        let (width, height, duration_us, is_nv12, gpu_bgra_handles) = init_rx
             .recv()
             .map_err(|_| anyhow!("Decoder thread exited before sending init result"))??;
 
@@ -183,7 +203,7 @@ impl VideoDecoder {
             audio_flush_gen,
             width,
             height,
-            gpu_bgra_handle,
+            gpu_bgra_handles,
             stop,
             thread: Some(handle),
             audio_thread: Some(audio_handle),
@@ -203,7 +223,7 @@ impl VideoDecoder {
 #[allow(clippy::too_many_arguments)]
 fn decode_thread(
     source: String,
-    init_tx: std::sync::mpsc::Sender<Result<(u32, u32, u64, bool, Option<isize>)>>,
+    init_tx: std::sync::mpsc::Sender<Result<(u32, u32, u64, bool, Option<Vec<OwnedHandle>>)>>,
     latest: Arc<Mutex<Option<VideoFrame>>>,
     current_pts_us:  Arc<AtomicU64>,
     paused:          Arc<AtomicBool>,
@@ -366,9 +386,13 @@ struct D3d11VpState {
     video_context: windows::Win32::Graphics::Direct3D11::ID3D11VideoContext,
     enumerator:    windows::Win32::Graphics::Direct3D11::ID3D11VideoProcessorEnumerator,
     processor:     windows::Win32::Graphics::Direct3D11::ID3D11VideoProcessor,
-    output_view:   windows::Win32::Graphics::Direct3D11::ID3D11VideoProcessorOutputView,
-    /// Keep the shared BGRA texture alive; its memory is also held by Vulkan.
-    _bgra_tex:     windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
+    /// One view per shared BGRA texture, indexed by `GpuSlot::index`.  The views
+    /// keep the textures alive.
+    output_views:  Vec<windows::Win32::Graphics::Direct3D11::ID3D11VideoProcessorOutputView>,
+    /// Indices of the shared textures nobody is using.
+    free_slots:    Arc<Mutex<Vec<usize>>>,
+    /// 1×1 CPU-readable texture used to tell when a blit has really finished.
+    probe_tex:     windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
     d3d_context:   windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext,
     /// Whether the driver has a decoder for this codec (`None` = unknown).
     can_decode: Option<bool>,
@@ -377,15 +401,15 @@ struct D3d11VpState {
 }
 
 impl D3d11VpState {
-    /// Set up the video processor and create the shared BGRA output texture.
-    /// Returns the state and the NT HANDLE (as isize) for Vulkan import.
+    /// Set up the video processor and create the shared BGRA output textures.
+    /// Returns the state and the NT handles for Vulkan import.
     fn new(
         device:  &windows::Win32::Graphics::Direct3D11::ID3D11Device,
         context: &windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext,
         width: u32,
         height: u32,
         can_decode: Option<bool>,
-    ) -> Result<(Self, isize)> {
+    ) -> Result<(Self, Vec<OwnedHandle>)> {
         use windows::Win32::Graphics::Direct3D11::*;
         use windows::Win32::Graphics::Dxgi::*;
         use windows::Win32::Graphics::Dxgi::Common::*;
@@ -415,7 +439,7 @@ impl D3d11VpState {
             let processor = video_device.CreateVideoProcessor(&enumerator, 0)
                 .map_err(|e| anyhow!("CreateVideoProcessor: {e}"))?;
 
-            // Shared BGRA output texture (D3D11 + Vulkan share via NT handle).
+            // Shared BGRA output textures (D3D11 + Vulkan share via NT handle).
             let bgra_desc = D3D11_TEXTURE2D_DESC {
                 Width:     width,
                 Height:    height,
@@ -429,56 +453,140 @@ impl D3d11VpState {
                 MiscFlags: (D3D11_RESOURCE_MISC_SHARED_NTHANDLE.0
                             | D3D11_RESOURCE_MISC_SHARED.0) as u32,
             };
-            let mut bgra_tex_opt = None;
-            device.CreateTexture2D(&bgra_desc, None, Some(&mut bgra_tex_opt))
-                .map_err(|e| anyhow!("CreateTexture2D (BGRA shared): {e}"))?;
-            let bgra_tex: ID3D11Texture2D = bgra_tex_opt.unwrap();
-
-            // Video processor output view for the BGRA texture.
+            // Video processor output view for each BGRA texture.
             let out_view_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
                 ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
                 Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
                     Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 },
                 },
             };
-            let mut output_view_opt: Option<ID3D11VideoProcessorOutputView> = None;
-            video_device
-                .CreateVideoProcessorOutputView(
-                    &bgra_tex, &enumerator, &out_view_desc,
-                    Some(&mut output_view_opt),
-                )
-                .map_err(|e| anyhow!("CreateVideoProcessorOutputView: {e}"))?;
-            let output_view = output_view_opt.unwrap();
+            let mut output_views = Vec::with_capacity(GPU_BUFFERS);
+            let mut handles      = Vec::with_capacity(GPU_BUFFERS);
+            for _ in 0..GPU_BUFFERS {
+                let mut bgra_tex_opt = None;
+                device.CreateTexture2D(&bgra_desc, None, Some(&mut bgra_tex_opt))
+                    .map_err(|e| anyhow!("CreateTexture2D (BGRA shared): {e}"))?;
+                let bgra_tex: ID3D11Texture2D = bgra_tex_opt.unwrap();
 
-            // Export the BGRA texture as an NT handle for Vulkan to import.
-            let dxgi_res: IDXGIResource1 = bgra_tex.cast()
-                .map_err(|e| anyhow!("IDXGIResource1 cast: {e}"))?;
-            // 0x10000000 = GENERIC_ALL (read + write)
-            let handle = dxgi_res
-                .CreateSharedHandle(None, 0x10000000u32, windows::core::PCWSTR::null())
-                .map_err(|e| anyhow!("CreateSharedHandle: {e}"))?;
-            let handle_raw = handle.0 as isize;
+                let mut output_view_opt: Option<ID3D11VideoProcessorOutputView> = None;
+                video_device
+                    .CreateVideoProcessorOutputView(
+                        &bgra_tex, &enumerator, &out_view_desc,
+                        Some(&mut output_view_opt),
+                    )
+                    .map_err(|e| anyhow!("CreateVideoProcessorOutputView: {e}"))?;
+                output_views.push(output_view_opt.unwrap());
 
-            vprintln!("Video: D3D11VP GPU path enabled ({width}×{height} BGRA shared handle)");
+                // Export the BGRA texture as an NT handle for Vulkan to import.
+                let dxgi_res: IDXGIResource1 = bgra_tex.cast()
+                    .map_err(|e| anyhow!("IDXGIResource1 cast: {e}"))?;
+                // 0x10000000 = GENERIC_ALL (read + write)
+                let handle = dxgi_res
+                    .CreateSharedHandle(None, 0x10000000u32, windows::core::PCWSTR::null())
+                    .map_err(|e| anyhow!("CreateSharedHandle: {e}"))?;
+                // Importing doesn't take ownership, and an open handle keeps the
+                // texture's memory allocated, so make sure it gets closed.
+                handles.push(OwnedHandle::from_raw_handle(handle.0));
+            }
+
+            let probe_desc = D3D11_TEXTURE2D_DESC {
+                Width:  1,
+                Height: 1,
+                Usage:  D3D11_USAGE_STAGING,
+                BindFlags: 0,
+                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                MiscFlags: 0,
+                ..bgra_desc
+            };
+            let mut probe_opt = None;
+            device.CreateTexture2D(&probe_desc, None, Some(&mut probe_opt))
+                .map_err(|e| anyhow!("CreateTexture2D (probe): {e}"))?;
+
+            vprintln!("Video: D3D11VP GPU path enabled ({GPU_BUFFERS} × {width}×{height} BGRA shared handles)");
 
             Ok((Self {
                 video_device,
                 video_context,
                 enumerator,
                 processor,
-                output_view,
-                _bgra_tex: bgra_tex,
+                output_views,
+                free_slots: Arc::new(Mutex::new((0..GPU_BUFFERS).collect())),
+                probe_tex: probe_opt.unwrap(),
                 d3d_context: context.clone(),
                 can_decode,
                 logged_decode_path: std::cell::Cell::new(false),
-            }, handle_raw))
+            }, handles))
         }
     }
 
-    /// GPU NV12→BGRA blit for the current frame.  Fast path replacing
-    /// the 22 ms `Lock2DSize` CPU copy.
+    /// Get a shared texture nobody is using.  If they are all busy, wait briefly
+    /// for Vulkan to finish with one, then give up on the frame in `latest` that
+    /// the app never picked up.  Returns `None` if nothing frees up in time.
+    /// Adds frames given up to `skipped`.
+    fn acquire_slot(
+        &self,
+        latest: &Mutex<Option<VideoFrame>>,
+        stop: &AtomicBool,
+        skipped: &mut u64,
+    ) -> Option<GpuSlot> {
+        let start = Instant::now();
+        loop {
+            // Separate statement so the lock isn't held below.
+            let index = self.free_slots.lock().unwrap().pop();
+            if let Some(index) = index {
+                return Some(GpuSlot { index, free: Arc::clone(&self.free_slots) });
+            }
+            let waited = start.elapsed();
+            if waited > Duration::from_millis(100) || stop.load(Ordering::Relaxed) {
+                *skipped += 1;
+                return None;
+            }
+            if waited > Duration::from_millis(5) && latest.lock().unwrap().take().is_some() {
+                *skipped += 1;
+            }
+            thread::sleep(Duration::from_micros(500));
+        }
+    }
+
+    /// Block until the GPU has finished the last `process_frame` blit.
+    ///
+    /// This waits for the pixel that `process_frame` copied out of the result.
+    /// Don't use a D3D11 event query instead.  In testing (NVIDIA, 8K HEVC) it
+    /// let unfinished frames through while the decoder was still catching up
+    /// after opening or looping, and they were displayed torn.
+    fn wait_for_gpu(&self) -> Result<()> {
+        use windows::Win32::Graphics::Direct3D11::*;
+        use windows::Win32::Graphics::Dxgi::DXGI_ERROR_WAS_STILL_DRAWING;
+
+        let start = Instant::now();
+        loop {
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            let result = unsafe {
+                self.d3d_context.Map(
+                    &self.probe_tex, 0, D3D11_MAP_READ,
+                    D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32, Some(&mut mapped),
+                )
+            };
+            match result {
+                Ok(()) => {
+                    unsafe { self.d3d_context.Unmap(&self.probe_tex, 0) };
+                    return Ok(());
+                }
+                Err(e) if e.code() == DXGI_ERROR_WAS_STILL_DRAWING => {}
+                Err(e) => return Err(anyhow!("Map (blit done): {e}")),
+            }
+            if start.elapsed() > Duration::from_secs(5) {
+                return Err(anyhow!("GPU did not finish converting a frame within 5 s"));
+            }
+            thread::sleep(Duration::from_micros(200));
+        }
+    }
+
+    /// Submit the GPU NV12/P010→BGRA blit for `sample` into `slot`'s texture.
+    /// The texture isn't ready to read until `wait_for_gpu` returns.
     fn process_frame(
         &self,
+        slot: &GpuSlot,
         sample: &windows::Win32::Media::MediaFoundation::IMFSample,
     ) -> Result<()> {
         use windows::Win32::Graphics::Direct3D11::*;
@@ -549,7 +657,7 @@ impl D3d11VpState {
             };
             let blt = self.video_context.VideoProcessorBlt(
                 &self.processor,
-                &self.output_view,
+                &self.output_views[slot.index],
                 0,
                 std::slice::from_ref(&stream),
             );
@@ -558,7 +666,14 @@ impl D3d11VpState {
             std::mem::ManuallyDrop::drop(&mut stream.pInputSurface);
             blt.map_err(|e| anyhow!("VideoProcessorBlt: {e}"))?;
 
-            // Flush: submit commands to GPU so Vulkan can read the result.
+            // Copy one pixel of the result for `wait_for_gpu` to wait on.
+            let output = self.output_views[slot.index].GetResource()
+                .map_err(|e| anyhow!("GetResource (blit output): {e}"))?;
+            let pixel = D3D11_BOX { left: 0, top: 0, front: 0, right: 1, bottom: 1, back: 1 };
+            self.d3d_context.CopySubresourceRegion(
+                &self.probe_tex, 0, 0, 0, 0, &output, 0, Some(&pixel),
+            );
+            // Submit now so the GPU works while this thread sleeps for pacing.
             self.d3d_context.Flush();
         }
         Ok(())
@@ -639,7 +754,7 @@ unsafe fn query_duration_us(
 #[allow(clippy::too_many_arguments)]
 fn open_and_decode(
     source: String,
-    init_tx: std::sync::mpsc::Sender<Result<(u32, u32, u64, bool, Option<isize>)>>,
+    init_tx: std::sync::mpsc::Sender<Result<(u32, u32, u64, bool, Option<Vec<OwnedHandle>>)>>,
     latest: &Arc<Mutex<Option<VideoFrame>>>,
     current_pts_us:  &Arc<AtomicU64>,
     paused:          &Arc<AtomicBool>,
@@ -794,8 +909,8 @@ fn open_and_decode(
     let vp = if matches!(fmt, DecodeFmt::Nv12 | DecodeFmt::P010) {
         if let Some((_, ref dev, ref ctx)) = d3d {
             match D3d11VpState::new(dev, ctx, width, height, can_decode) {
-                Ok((vp, handle)) => {
-                    let _ = init_tx.send(Ok((width, height, duration_us, false, Some(handle))));
+                Ok((vp, handles)) => {
+                    let _ = init_tx.send(Ok((width, height, duration_us, false, Some(handles))));
                     Some(vp)
                 }
                 Err(e) => {
@@ -844,6 +959,7 @@ fn open_and_decode(
     let mut timing_read_ns: u64  = 0;
     let mut timing_extr_ns: u64  = 0;
     let mut timing_frames:  u64  = 0;
+    let mut timing_skipped: u64  = 0; // decoded but never shown by the app
     let mut next_timing_log       = 300u64; // log after first 300 frames
     // Consecutive ReadSample calls that returned no frame (stream tick or null sample).
     // MF uses these instead of MF_SOURCE_READERF_ENDOFSTREAM for some sources
@@ -1045,10 +1161,32 @@ fn open_and_decode(
             audio_flush_gen.fetch_add(1, Ordering::Relaxed);
         }
 
+        // ── start GPU conversion ───────────────────────────────────────────
+        // Done before pacing so that it, and the decode it depends on, can
+        // finish while we sleep.
+        let t_extr0 = Instant::now();
+        let gpu_slot = match vp {
+            Some(ref vp) if matches!(fmt, DecodeFmt::Nv12 | DecodeFmt::P010) => {
+                let Some(slot) = vp.acquire_slot(latest, stop, &mut timing_skipped) else {
+                    continue 'decode;
+                };
+                vp.process_frame(&slot, &sample)?;
+                Some(slot)
+            }
+            _ => None,
+        };
+        let convert_time = t_extr0.elapsed();
+
         // ── speed-adjusted pacing ──────────────────────────────────────────
         let speed = SPEEDS[speed_index.load(Ordering::Relaxed) as usize];
         match wall_start {
             None => {
+                // After opening or seeking, the first frame can take tens of
+                // milliseconds.  Start the clock once it's ready, or the frames
+                // after it are all late and some never get shown.
+                if let (Some(vp), Some(_)) = (&vp, &gpu_slot) {
+                    vp.wait_for_gpu()?;
+                }
                 wall_start = Some(Instant::now());
                 pts_start = timestamp;
                 // Signal the audio callback that the video clock is now
@@ -1096,17 +1234,15 @@ fn open_and_decode(
         }
 
         // ── frame extraction ──────────────────────────────────────────────
-        // GPU path: D3D11VP blits NV12→BGRA into the shared texture (~0.1 ms).
+        // GPU path: wait for the conversion started above to finish.
         // CPU path: copy raw Y+UV planes; GPU shader handles YCbCr → RGB.
         // BGRA/YUY2: CPU converts to BGRA (only reached on HW-decode fallback).
         let t_extr0 = Instant::now();
         let frame = match fmt {
             DecodeFmt::Nv12 | DecodeFmt::P010 => {
-                if let Some(ref vp) = vp {
-                    match vp.process_frame(&sample) {
-                        Ok(()) => VideoFrame { data: vec![], format: VideoFormat::GpuReady },
-                        Err(e) => return Err(e),
-                    }
+                if let (Some(vp), Some(slot)) = (&vp, gpu_slot) {
+                    vp.wait_for_gpu()?;
+                    VideoFrame { data: vec![], format: VideoFormat::GpuReady(slot) }
                 } else if fmt == DecodeFmt::P010 {
                     return Err(anyhow!("P010 output requires the D3D11 video processor"));
                 } else {
@@ -1132,7 +1268,7 @@ fn open_and_decode(
 
         // Accumulate frame timing; log periodically in verbose mode.
         timing_read_ns  += t_read1.duration_since(t_read0).as_nanos() as u64;
-        timing_extr_ns  += t_extr1.duration_since(t_extr0).as_nanos() as u64;
+        timing_extr_ns  += (convert_time + t_extr1.duration_since(t_extr0)).as_nanos() as u64;
         timing_frames   += 1;
         if timing_frames >= next_timing_log {
             next_timing_log += 300;
@@ -1140,14 +1276,17 @@ fn open_and_decode(
             let avg_extr = timing_extr_ns / timing_frames;
             vprintln!(
                 "Video timing ({timing_frames} frames): \
-                 ReadSample avg={:.1}ms  extract avg={:.1}ms  total avg={:.1}ms",
+                 ReadSample avg={:.1}ms  extract avg={:.1}ms  total avg={:.1}ms  \
+                 not shown={timing_skipped}",
                 avg_read as f64 / 1_000_000.0,
                 avg_extr as f64 / 1_000_000.0,
                 (avg_read + avg_extr) as f64 / 1_000_000.0,
             );
         }
 
-        *latest.lock().unwrap() = Some(frame);
+        if latest.lock().unwrap().replace(frame).is_some() {
+            timing_skipped += 1;
+        }
     }
 
     Ok(())
