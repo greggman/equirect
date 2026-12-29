@@ -1,6 +1,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use crate::vprintln;
 use std::os::windows::io::{FromRawHandle as _, OwnedHandle};
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -375,6 +376,55 @@ fn av1_is_10bit(media_type: &windows::Win32::Media::MediaFoundation::IMFMediaTyp
 }
 
 // ── D3D11 video-processor state ────────────────────────────────────────────
+
+/// How many frames to decode ahead of the one being shown.
+///
+/// Decoding runs on the GPU after `ReadSample` returns, and some frames (keyframes
+/// above all) take longer than the time between frames.  Starting early hides that;
+/// otherwise they arrive late, together with the next one, and one is never shown.
+const READ_AHEAD: usize = 3;
+
+/// What one `ReadSample` call returned.
+#[derive(Default)]
+struct ReadResult {
+    flags: u32,
+    timestamp: i64,
+    sample: Option<windows::Win32::Media::MediaFoundation::IMFSample>,
+}
+
+/// Call `ReadSample` until `queue` holds `count` results or the stream has ended.
+/// Returns `false` if reading failed.
+fn read_until(
+    reader: &windows::Win32::Media::MediaFoundation::IMFSourceReader,
+    stream: u32,
+    queue: &mut VecDeque<ReadResult>,
+    count: usize,
+) -> bool {
+    // Reading past the end of the stream is unreliable, so stop there.
+    while queue.len() < count && !queue.back().is_some_and(|r| r.flags & 0x04 != 0) {
+        let mut r = ReadResult::default();
+        let result = unsafe {
+            reader.ReadSample(
+                stream,
+                0,
+                None,
+                Some(&mut r.flags as *mut u32 as *mut _),
+                Some(&mut r.timestamp),
+                Some(&mut r.sample),
+            )
+        };
+        if let Err(e) = result {
+            eprintln!("Video: ReadSample error {e} (flags={:#010x})", r.flags);
+            return false;
+        }
+        if r.flags & 0x01 != 0 {
+            eprintln!("Video: MF_SOURCE_READERF_ERROR");
+            return false;
+        }
+        queue.push_back(r);
+    }
+    true
+}
 
 /// How the YUV values of a video map to RGB.
 #[derive(Clone, Copy, Debug)]
@@ -1009,6 +1059,8 @@ fn open_and_decode(
     let mut timing_frames:  u64  = 0;
     let mut timing_skipped: u64  = 0; // decoded but never shown by the app
     let mut next_timing_log       = 300u64; // log after first 300 frames
+    // Results of ReadSample calls made ahead of time, oldest first.
+    let mut read_ahead: VecDeque<ReadResult> = VecDeque::new();
     // Consecutive ReadSample calls that returned no frame (stream tick or null sample).
     // MF uses these instead of MF_SOURCE_READERF_ENDOFSTREAM for some sources
     // (SMB network drives, some HTTP servers).  A sustained run signals EOF.
@@ -1029,6 +1081,7 @@ fn open_and_decode(
                     us as f64 / 1_000_000.0,
                     seek_until_us.map(|u| format!("{:.3}s", u as f64 / 1_000_000.0)));
                 unsafe { seek_reader_to(&reader, us) };
+                read_ahead.clear();
                 wall_start = None;
                 seek_until_us = Some(us);
                 decode_one = true; // show the seeked frame even if paused
@@ -1069,35 +1122,13 @@ fn open_and_decode(
 
         decode_one = false;
 
-        // ── read next sample ───────────────────────────────────────────────
-        let mut flags: u32 = 0;
-        let mut timestamp: i64 = 0;
-        let mut sample: Option<IMFSample> = None;
-
+        // ── take the next sample ───────────────────────────────────────────
         let t_read0 = Instant::now();
-        let read_ok = unsafe {
-            reader
-                .ReadSample(
-                    FIRST_VIDEO,
-                    0,
-                    None,
-                    Some(&mut flags as *mut u32 as *mut _),
-                    Some(&mut timestamp),
-                    Some(&mut sample),
-                )
-                .is_ok()
-        };
-        let t_read1 = Instant::now();
-
-        if !read_ok {
-            eprintln!("Video: ReadSample error (flags={flags:#010x})");
+        if read_ahead.is_empty() && !read_until(&reader, FIRST_VIDEO, &mut read_ahead, 1) {
             break 'decode;
         }
-
-        if flags & 0x01 != 0 {
-            eprintln!("Video: MF_SOURCE_READERF_ERROR");
-            break 'decode;
-        }
+        let ReadResult { flags, timestamp, sample } = read_ahead.pop_front().unwrap();
+        let mut read_time = t_read0.elapsed();
 
         // EOF — reopen the source reader to loop cleanly.
         // Seeking after EOF is unreliable in MF (produces infinite stream ticks).
@@ -1115,6 +1146,7 @@ fn open_and_decode(
                 Ok((new_reader, new_fmt, ..)) => {
                     reader = new_reader;
                     fmt    = new_fmt;
+                    read_ahead.clear();
                     if seek_to > 0 {
                         unsafe { seek_reader_to(&reader, seek_to) };
                     }
@@ -1149,6 +1181,7 @@ fn open_and_decode(
                     Ok((new_reader, new_fmt, ..)) => {
                         reader = new_reader;
                         fmt    = new_fmt;
+                        read_ahead.clear();
                         if seek_to > 0 {
                             unsafe { seek_reader_to(&reader, seek_to) };
                         }
@@ -1179,6 +1212,7 @@ fn open_and_decode(
             if pts_us >= end {
                 let start = loop_start_us.load(Ordering::Relaxed);
                 unsafe { seek_reader_to(&reader, start) };
+                read_ahead.clear();
                 // Sync audio to the loop-start point.
                 audio_seek.store(start, Ordering::Relaxed);
                 audio_flush_gen.fetch_add(1, Ordering::Relaxed);
@@ -1225,6 +1259,14 @@ fn open_and_decode(
         };
         let convert_time = t_extr0.elapsed();
 
+        // ── read ahead ─────────────────────────────────────────────────────
+        // After the conversion, which would otherwise queue behind these decodes.
+        let t_read0 = Instant::now();
+        if !read_until(&reader, FIRST_VIDEO, &mut read_ahead, READ_AHEAD) {
+            break 'decode;
+        }
+        read_time += t_read0.elapsed();
+
         // ── speed-adjusted pacing ──────────────────────────────────────────
         let speed = SPEEDS[speed_index.load(Ordering::Relaxed) as usize];
         match wall_start {
@@ -1265,6 +1307,7 @@ fn open_and_decode(
                             sync_us as f64 / 1_000_000.0,
                         );
                         unsafe { seek_reader_to(&reader, sync_us) };
+                        read_ahead.clear();
                         wall_start = None;
                         seek_until_us = Some(sync_us);
                         audio_seek.store(sync_us, Ordering::Relaxed);
@@ -1315,7 +1358,7 @@ fn open_and_decode(
         let t_extr1 = Instant::now();
 
         // Accumulate frame timing; log periodically in verbose mode.
-        timing_read_ns  += t_read1.duration_since(t_read0).as_nanos() as u64;
+        timing_read_ns  += read_time.as_nanos() as u64;
         timing_extr_ns  += (convert_time + t_extr1.duration_since(t_extr0)).as_nanos() as u64;
         timing_frames   += 1;
         if timing_frames >= next_timing_log {
