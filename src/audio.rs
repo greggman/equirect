@@ -176,6 +176,84 @@ impl LinearResampler {
     }
 }
 
+// ── Channel mixer ────────────────────────────────────────────────────────────
+
+#[derive(Clone, Copy, PartialEq)]
+enum Speaker { Left, Right, Center, Lfe, BackLeft, BackRight, BackCenter, SideLeft, SideRight }
+
+/// Speakers in Windows' standard order for a channel count.
+fn speakers(channels: usize) -> &'static [Speaker] {
+    use Speaker::*;
+    match channels {
+        1 => &[Center],
+        2 => &[Left, Right],
+        3 => &[Left, Right, Center],
+        4 => &[Left, Right, BackLeft, BackRight],
+        5 => &[Left, Right, Center, BackLeft, BackRight],
+        6 => &[Left, Right, Center, Lfe, BackLeft, BackRight],
+        7 => &[Left, Right, Center, Lfe, BackCenter, SideLeft, SideRight],
+        _ => &[Left, Right, Center, Lfe, BackLeft, BackRight, SideLeft, SideRight],
+    }
+}
+
+/// Converts interleaved audio from the file's channel count to the device's.
+/// Devices usually accept only their own channel count.
+struct ChannelMixer {
+    ch_in:  usize,
+    ch_out: usize,
+    /// `gains[out * ch_in + in]`
+    gains:  Vec<f32>,
+}
+
+impl ChannelMixer {
+    fn new(ch_in: usize, ch_out: usize) -> Self {
+        let mut gains = vec![0.0; ch_in * ch_out];
+        if ch_in == ch_out {
+            for c in 0..ch_in { gains[c * ch_in + c] = 1.0; }
+            return Self { ch_in, ch_out, gains };
+        }
+
+        let outs = speakers(ch_out);
+        let find = |s| outs.iter().take(ch_out).position(|&o| o == s);
+        for (i, &speaker) in speakers(ch_in).iter().take(ch_in).enumerate() {
+            use Speaker::*;
+            if let Some(o) = find(speaker) {
+                gains[o * ch_in + i] = 1.0;
+                continue;
+            }
+            // The device lacks this speaker: play it from the front ones.
+            let (left, right) = match speaker {
+                Left  | BackLeft  | SideLeft  => (1.0, 0.0),
+                Right | BackRight | SideRight => (0.0, 1.0),
+                Center | BackCenter           => (1.0, 1.0),
+                Lfe                           => continue, // normal to drop when downmixing
+            };
+            // -3 dB for what moves, except mono, which would just get quieter.
+            let gain = if ch_in == 1 { 1.0 } else { std::f32::consts::FRAC_1_SQRT_2 };
+            match (find(Left), find(Right)) {
+                (Some(l), Some(r)) => {
+                    gains[l * ch_in + i] += left  * gain;
+                    gains[r * ch_in + i] += right * gain;
+                }
+                _ => gains[i] += (left + right) * 0.5 * gain, // mono device
+            }
+        }
+
+        // Scale everything down equally so no output can clip.
+        let peak = gains.chunks(ch_in).map(|row| row.iter().sum::<f32>()).fold(1.0, f32::max);
+        for g in &mut gains { *g /= peak; }
+        Self { ch_in, ch_out, gains }
+    }
+
+    fn mix(&self, input: &[f32], output: &mut [f32]) {
+        for (i, o) in input.chunks_exact(self.ch_in).zip(output.chunks_exact_mut(self.ch_out)) {
+            for (row, s) in self.gains.chunks_exact(self.ch_in).zip(o) {
+                *s = row.iter().zip(i).map(|(g, v)| g * v).sum();
+            }
+        }
+    }
+}
+
 // ── AudioPlayer ───────────────────────────────────────────────────────────────
 
 pub struct AudioPlayer {
@@ -202,13 +280,13 @@ impl AudioPlayer {
 
         // Use the device's preferred sample rate.  If the file rate differs,
         // fold the ratio into the OLA speed so pitch and timing stay correct.
-        let device_sr = device.default_output_config()
-            .map(|c| c.sample_rate().0)
-            .unwrap_or(sample_rate);
+        let (device_sr, device_ch) = device.default_output_config()
+            .map(|c| (c.sample_rate().0, c.channels()))
+            .unwrap_or((sample_rate, channels));
         let file_sr = sample_rate;
 
         vprintln!(
-            "Audio: device=\"{device_name}\"  file={file_sr} Hz  device={device_sr} Hz  channels={channels}"
+            "Audio: device=\"{device_name}\"  file={file_sr} Hz  device={device_sr} Hz  channels={channels}→{device_ch}"
         );
         if device_sr != file_sr {
             vprintln!(
@@ -218,7 +296,7 @@ impl AudioPlayer {
         }
 
         let config = cpal::StreamConfig {
-            channels,
+            channels: device_ch,
             sample_rate: cpal::SampleRate(device_sr),
             buffer_size: cpal::BufferSize::Default,
         };
@@ -230,6 +308,9 @@ impl AudioPlayer {
 
         // A/V sync tracking (frames = per-channel sample count).
         let ch            = channels as usize;
+        let out_ch        = device_ch as usize;
+        let mixer         = ChannelMixer::new(ch, out_ch);
+        let mut file_buf: Vec<f32> = Vec::new(); // file's channels, before mixing
         let log_interval  = device_sr as u64 * 5; // log every 5 s of playback
         let mut frames_played: u64  = 0;
         let mut next_log_at: u64    = log_interval;
@@ -272,8 +353,8 @@ impl AudioPlayer {
                     if first_callback {
                         first_callback = false;
                         vprintln!(
-                            "Audio: cpal buffer = {} samples ({} frames at {device_sr} Hz  {ch} ch)",
-                            data.len(), data.len() / ch,
+                            "Audio: cpal buffer = {} samples ({} frames at {device_sr} Hz  {out_ch} ch)",
+                            data.len(), data.len() / out_ch,
                         );
                     }
 
@@ -285,6 +366,9 @@ impl AudioPlayer {
                         for s in data.iter_mut() { *s = 0.0; }
                         return;
                     }
+
+                    let frames = data.len() / out_ch;
+                    file_buf.resize(frames * ch, 0.0);
 
                     let idx = speed_index.load(Ordering::Relaxed) as usize;
 
@@ -298,7 +382,7 @@ impl AudioPlayer {
                         if device_sr == file_sr {
                             // ── 1× pass-through, rates match ─────────────────
                             let mut underran = false;
-                            for s in data.iter_mut() {
+                            for s in file_buf.iter_mut() {
                                 match rx.try_recv() {
                                     Ok(v)  => *s = v,
                                     Err(_) => { *s = 0.0; underran = true; }
@@ -307,17 +391,18 @@ impl AudioPlayer {
                             if underran { underruns += 1; }
                         } else {
                             // ── 1× with sample-rate conversion ───────────────
-                            linear.fill(data, &rx);
+                            linear.fill(&mut file_buf, &rx);
                         }
                     } else {
                         // ── slow-motion OLA (fold resample ratio into speed) ──
                         let speed = SPEEDS[idx.min(SPEEDS.len() - 1)]
                             * (file_sr as f32 / device_sr as f32);
-                        ola.fill(data, &rx, speed);
+                        ola.fill(&mut file_buf, &rx, speed);
                     }
+                    mixer.mix(&file_buf, data);
 
                     // ── A/V sync logging (verbose, every 5 s) ────────────────
-                    frames_played += (data.len() / ch) as u64;
+                    frames_played += frames as u64;
                     if frames_played >= next_log_at {
                         next_log_at += log_interval;
                         let elapsed_us = frames_played * 1_000_000 / device_sr as u64;
@@ -348,5 +433,46 @@ impl AudioPlayer {
             return None;
         }
         Some(Self { _stream: stream })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mix(ch_out: usize, input: &[f32]) -> Vec<f32> {
+        let mut out = vec![0.0; ch_out];
+        ChannelMixer::new(input.len(), ch_out).mix(input, &mut out);
+        out
+    }
+
+    #[test]
+    fn mono_plays_from_both_sides_at_full_volume() {
+        assert_eq!(mix(2, &[0.5]), [0.5, 0.5]);
+    }
+
+    #[test]
+    fn matching_layouts_are_untouched() {
+        assert_eq!(mix(2, &[0.1, 0.2]), [0.1, 0.2]);
+        assert_eq!(mix(6, &[0.1, 0.2, 0.3, 0.4, 0.5, 0.6]), [0.1, 0.2, 0.3, 0.4, 0.5, 0.6]);
+    }
+
+    #[test]
+    fn stereo_uses_the_front_speakers_of_surround_devices() {
+        assert_eq!(mix(8, &[0.1, 0.2]), [0.1, 0.2, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn surround_downmix_keeps_sides_apart_and_never_clips() {
+        let left = mix(2, &[1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+        assert!(left[0] > 0.5 && left[1] == 0.0);
+        let center = mix(2, &[0.0, 0.0, 1.0, 0.0, 0.0, 0.0]);
+        assert!(center[0] > 0.2 && center[0] == center[1]);
+        for ch_in in 1..=8 {
+            for ch_out in 1..=8 {
+                let out = mix(ch_out, &vec![1.0; ch_in]);
+                assert!(out.iter().all(|&s| s <= 1.0001), "{ch_in}→{ch_out}: {out:?}");
+            }
+        }
     }
 }
