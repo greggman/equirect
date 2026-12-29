@@ -248,15 +248,18 @@ fn decode_thread(
 
 // ── D3D11 device manager for hardware-accelerated decode ──────────────────
 
+/// Media Foundation device manager, plus the D3D11 device and context behind it.
+type D3d = (
+    windows::Win32::Media::MediaFoundation::IMFDXGIDeviceManager,
+    windows::Win32::Graphics::Direct3D11::ID3D11Device,
+    windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext,
+);
+
 /// Create a D3D11 device (with video support), wrap it in an
 /// `IMFDXGIDeviceManager`, and return all three.  The device and context
 /// are used both by MF for hardware decode and by D3d11VpState for the
 /// GPU NV12→BGRA video-processor pass.
-fn create_d3d11_for_decode() -> Result<(
-    windows::Win32::Media::MediaFoundation::IMFDXGIDeviceManager,
-    windows::Win32::Graphics::Direct3D11::ID3D11Device,
-    windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext,
-)> {
+fn create_d3d11_for_decode() -> Result<D3d> {
     use windows::Win32::Foundation::HMODULE;
     use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
     use windows::Win32::Graphics::Direct3D11::{
@@ -305,6 +308,52 @@ fn create_d3d11_for_decode() -> Result<(
     }
 }
 
+/// Whether the GPU driver has a hardware decoder for `codec` (a FourCC) at the
+/// given bit depth.  Returns `None` for codecs we have no profile for.
+fn driver_can_decode(
+    device: &windows::Win32::Graphics::Direct3D11::ID3D11Device,
+    codec: &str,
+    is_10bit: bool,
+) -> Option<bool> {
+    use windows::Win32::Graphics::Direct3D11::*;
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_FORMAT_P010};
+    use windows::core::Interface as _;
+
+    let profile = match (codec, is_10bit) {
+        ("HEVC" | "HEVS" | "H265", false) => D3D11_DECODER_PROFILE_HEVC_VLD_MAIN,
+        ("HEVC" | "HEVS" | "H265", true)  => D3D11_DECODER_PROFILE_HEVC_VLD_MAIN10,
+        ("AV01", _)                       => D3D11_DECODER_PROFILE_AV1_VLD_PROFILE0,
+        ("H264", false)                   => D3D11_DECODER_PROFILE_H264_VLD_NOFGT,
+        _ => return None,
+    };
+    let format = if is_10bit { DXGI_FORMAT_P010 } else { DXGI_FORMAT_NV12 };
+    let video_device: ID3D11VideoDevice = device.cast().ok()?;
+    // Fails with E_INVALIDARG when the driver doesn't know the profile at all.
+    Some(unsafe { video_device.CheckVideoDecoderFormat(&profile, format) }
+        .is_ok_and(|b| b.as_bool()))
+}
+
+/// Whether an MP4 AV1 stream is 10-bit (or deeper), read from the `av1C` box
+/// in its sample description.  MF exposes no bit depth for AV1, and nothing at
+/// all for MKV/WebM, where this returns false.
+fn av1_is_10bit(media_type: &windows::Win32::Media::MediaFoundation::IMFMediaType) -> bool {
+    use windows::Win32::Media::MediaFoundation::MF_MT_MPEG4_SAMPLE_DESCRIPTION;
+
+    let mut stsd = unsafe {
+        let Ok(len) = media_type.GetBlobSize(&MF_MT_MPEG4_SAMPLE_DESCRIPTION) else { return false };
+        vec![0u8; len as usize]
+    };
+    if unsafe { media_type.GetBlob(&MF_MT_MPEG4_SAMPLE_DESCRIPTION, &mut stsd, None) }.is_err() {
+        return false;
+    }
+    // av1C payload: marker/version, profile/level, then a flags byte whose
+    // 0x40 bit is high_bitdepth.
+    stsd.windows(4)
+        .position(|w| w == b"av1C")
+        .and_then(|i| stsd.get(i + 6))
+        .is_some_and(|flags| flags & 0x40 != 0)
+}
+
 // ── D3D11 video-processor state ────────────────────────────────────────────
 
 /// GPU-side NV12→BGRA converter using the D3D11 Video Processor API.
@@ -321,6 +370,8 @@ struct D3d11VpState {
     /// Keep the shared BGRA texture alive; its memory is also held by Vulkan.
     _bgra_tex:     windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
     d3d_context:   windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext,
+    /// Whether the driver has a decoder for this codec (`None` = unknown).
+    can_decode: Option<bool>,
     /// Whether the decode path (hardware/software) has been logged yet.
     logged_decode_path: std::cell::Cell<bool>,
 }
@@ -333,6 +384,7 @@ impl D3d11VpState {
         context: &windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext,
         width: u32,
         height: u32,
+        can_decode: Option<bool>,
     ) -> Result<(Self, isize)> {
         use windows::Win32::Graphics::Direct3D11::*;
         use windows::Win32::Graphics::Dxgi::*;
@@ -417,6 +469,7 @@ impl D3d11VpState {
                 output_view,
                 _bgra_tex: bgra_tex,
                 d3d_context: context.clone(),
+                can_decode,
                 logged_decode_path: std::cell::Cell::new(false),
             }, handle_raw))
         }
@@ -449,12 +502,14 @@ impl D3d11VpState {
             let array_slice = dxgi_buf.GetSubresourceIndex()
                 .map_err(|e| anyhow!("GetSubresourceIndex: {e}"))?;
 
-            // MF falls back to software decode silently.  Only a hardware decoder
-            // outputs textures that were created with the DECODER bind flag.
+            // MF falls back to software decode silently.  Hardware decoders output
+            // textures created with the DECODER bind flag, but Microsoft's software
+            // AV1 decoder sets it too, so also check what the driver supports.
             if !self.logged_decode_path.replace(true) {
                 let mut desc = D3D11_TEXTURE2D_DESC::default();
                 nv12_tex.GetDesc(&mut desc);
-                let hw = desc.BindFlags & D3D11_BIND_DECODER.0 as u32 != 0;
+                let hw = desc.BindFlags & D3D11_BIND_DECODER.0 as u32 != 0
+                    && self.can_decode != Some(false);
                 vprintln!("Video: decoding in {}", if hw { "HARDWARE" } else { "SOFTWARE" });
             }
 
@@ -622,16 +677,16 @@ fn open_and_decode(
     let url = PCWSTR(wide.as_ptr());
 
     /// Open a fresh IMFSourceReader for the given URL, configured for video decode.
-    /// Returns (reader, format, width, height, duration_us).
+    /// Returns (reader, format, width, height, duration_us, driver_can_decode).
     fn open_reader(
         url: PCWSTR,
         source: &str,
         mf_hw_guid: &windows::core::GUID,
         first_video: u32,
         all_streams: u32,
-        d3d_mgr: Option<&windows::Win32::Media::MediaFoundation::IMFDXGIDeviceManager>,
+        d3d: Option<&D3d>,
         allow_p010: bool,
-    ) -> Result<(IMFSourceReader, DecodeFmt, u32, u32, u64)> {
+    ) -> Result<(IMFSourceReader, DecodeFmt, u32, u32, u64, Option<bool>)> {
         use windows::Win32::Media::MediaFoundation::*;
         unsafe {
             let mut attrs: Option<IMFAttributes> = None;
@@ -640,7 +695,7 @@ fn open_and_decode(
             let attrs = attrs.unwrap();
             attrs.SetUINT32(mf_hw_guid, 1).ok();
 
-            if let Some(mgr) = d3d_mgr {
+            if let Some((mgr, _, _)) = d3d {
                 attrs.SetUnknown(&MF_SOURCE_READER_D3D_MANAGER, mgr).ok();
                 vprintln!("Video: D3D11 device manager attached");
             } else {
@@ -686,14 +741,20 @@ fn open_and_decode(
             let fps = if fps_num >> 32 > 0 { (fps_num >> 32) as f64 / (fps_num & 0xFFFF_FFFF).max(1) as f64 } else { 0.0 };
             vprintln!("Video native: {native_w}×{native_h}  codec={codec_name}  fps={fps:.3}");
 
-            // HEVC Main10 and VP9 profile 2 are 10-bit; both report profile 2.
-            // Hardware decoders only output these as P010.  Asking for NV12
+            // Hardware decoders only output 10-bit video as P010.  Asking for NV12
             // makes MF silently fall back to its (very slow) software decoder.
-            let profile = native_type.GetUINT32(&MF_MT_VIDEO_PROFILE).unwrap_or(0);
-            let is_10bit = profile == 2
-                && (codec_name.starts_with("HEV") || codec_name.starts_with("VP9"));
-            vprintln!("Video: profile={profile} 10-bit={is_10bit}");
-            let prefer_p010 = is_10bit && allow_p010 && d3d_mgr.is_some();
+            // VP9 isn't listed: its decoder switches to P010 by itself.
+            let is_10bit = match codec_name.as_str() {
+                // Profile 2 is Main10.
+                "HEVC" | "HEVS" | "H265" =>
+                    native_type.GetUINT32(&MF_MT_VIDEO_PROFILE).unwrap_or(0) == 2,
+                "AV01" => av1_is_10bit(&native_type),
+                _ => false,
+            };
+            let can_decode = d3d.and_then(|(_, dev, _)| driver_can_decode(dev, &codec_name, is_10bit));
+            vprintln!("Video: 10-bit detected={is_10bit}  GPU driver can decode={can_decode:?}");
+            // In software NV12 is faster, so only ask for P010 when hardware can use it.
+            let prefer_p010 = is_10bit && allow_p010 && can_decode == Some(true);
 
             let fmt = try_set_output_format(&reader, first_video, prefer_p010)?;
 
@@ -710,19 +771,18 @@ fn open_and_decode(
 
             let duration_us = query_duration_us(&reader);
 
-            Ok((reader, fmt, width, height, duration_us))
+            Ok((reader, fmt, width, height, duration_us, can_decode))
         }
     }
 
     // ── D3D11 device + VP setup ───────────────────────────────────────────────
     let d3d = create_d3d11_for_decode().ok();
-    let d3d_mgr_ref = d3d.as_ref().map(|(mgr, _, _)| mgr);
 
     // ── first open: send init message ────────────────────────────────────────
     let mut allow_p010 = true;
-    let (mut reader, mut fmt, width, height, duration_us) =
+    let (mut reader, mut fmt, width, height, duration_us, can_decode) =
         match open_reader(url, &source, &MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
-                          FIRST_VIDEO, ALL_STREAMS, d3d_mgr_ref, allow_p010) {
+                          FIRST_VIDEO, ALL_STREAMS, d3d.as_ref(), allow_p010) {
             Ok(r) => r,
             Err(e) => {
                 let _ = init_tx.send(Err(e));
@@ -733,7 +793,7 @@ fn open_and_decode(
     // Set up GPU YUV→BGRA video processor if D3D11 is available and decode is NV12/P010.
     let vp = if matches!(fmt, DecodeFmt::Nv12 | DecodeFmt::P010) {
         if let Some((_, ref dev, ref ctx)) = d3d {
-            match D3d11VpState::new(dev, ctx, width, height) {
+            match D3d11VpState::new(dev, ctx, width, height, can_decode) {
                 Ok((vp, handle)) => {
                     let _ = init_tx.send(Ok((width, height, duration_us, false, Some(handle))));
                     Some(vp)
@@ -744,8 +804,8 @@ fn open_and_decode(
                     if fmt == DecodeFmt::P010 {
                         allow_p010 = false;
                         match open_reader(url, &source, &MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
-                                          FIRST_VIDEO, ALL_STREAMS, d3d_mgr_ref, allow_p010) {
-                            Ok((new_reader, new_fmt, _, _, _)) => {
+                                          FIRST_VIDEO, ALL_STREAMS, d3d.as_ref(), allow_p010) {
+                            Ok((new_reader, new_fmt, ..)) => {
                                 reader = new_reader;
                                 fmt    = new_fmt;
                             }
@@ -887,8 +947,8 @@ fn open_and_decode(
                 0
             };
             match open_reader(url, &source, &MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
-                             FIRST_VIDEO, ALL_STREAMS, d3d_mgr_ref, allow_p010) {
-                Ok((new_reader, new_fmt, _, _, _)) => {
+                             FIRST_VIDEO, ALL_STREAMS, d3d.as_ref(), allow_p010) {
+                Ok((new_reader, new_fmt, ..)) => {
                     reader = new_reader;
                     fmt    = new_fmt;
                     if seek_to > 0 {
@@ -921,8 +981,8 @@ fn open_and_decode(
                     0
                 };
                 match open_reader(url, &source, &MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
-                                 FIRST_VIDEO, ALL_STREAMS, d3d_mgr_ref, allow_p010) {
-                    Ok((new_reader, new_fmt, _, _, _)) => {
+                                 FIRST_VIDEO, ALL_STREAMS, d3d.as_ref(), allow_p010) {
+                    Ok((new_reader, new_fmt, ..)) => {
                         reader = new_reader;
                         fmt    = new_fmt;
                         if seek_to > 0 {
