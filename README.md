@@ -143,4 +143,23 @@ npx @greggman/svg-to-png resources/images/equirect.svg resources/images/icon-128
 
 Yea, I should add that to build but I don't expect to have to regenerate them often.
 
+### Test Videos
+
+`examples/make-test-videos.rs` generates sample videos covering the projections,
+stereo layouts, sizes, frame rates, codecs and containers, plus videos for checking
+tearing, color and audio. It needs [ffmpeg](https://ffmpeg.org) on your path, or
+pass `--ffmpeg <path>`.
+
+```sh
+cargo run --release --example make-test-videos            # make all of them in test-videos/
+cargo run --release --example make-test-videos -- --list  # list them
+cargo run --release --example make-test-videos -- layouts 8k-hevc10  # make only some
+cargo run --release --example make-test-videos -- --help
+```
+
+The file names say which projection and stereo layout to pick in settings.
+
+**Warning:** `tearing/flash-*` flash black and white at 60 fps. Don't play them if
+you are sensitive to flashing light, and don't play them in a headset.
+
 ## License: MIT
