@@ -1120,8 +1120,6 @@ fn open_and_decode(
             vprintln!("Video: unpaused — resetting wall clock pacing");
         }
 
-        decode_one = false;
-
         // ── take the next sample ───────────────────────────────────────────
         let t_read0 = Instant::now();
         if read_ahead.is_empty() && !read_until(&reader, FIRST_VIDEO, &mut read_ahead, 1) {
@@ -1378,6 +1376,9 @@ fn open_and_decode(
         if latest.lock().unwrap().replace(frame).is_some() {
             timing_skipped += 1;
         }
+        // Cleared only now: a seek decodes from the keyframe before its target, so
+        // it can take many frames to reach the one to show.
+        decode_one = false;
     }
 
     Ok(())
