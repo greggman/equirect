@@ -227,6 +227,9 @@ pub struct VideoSwapchain {
     pub width:  u32,
     pub height: u32,
     blit: VideoBlit,
+    /// The swapchain doesn't hold the current frame yet.  Starts true because a
+    /// layer may only use a swapchain that has had an image released.
+    needs_copy: bool,
 }
 
 impl VideoSwapchain {
@@ -275,6 +278,7 @@ impl VideoSwapchain {
             width,
             height,
             blit,
+            needs_copy: true,
         })
     }
 
@@ -282,16 +286,21 @@ impl VideoSwapchain {
     /// blit source.
     pub fn set_texture(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, texture: &VideoTexture) {
         self.blit.set_texture(device, queue, texture);
+        self.needs_copy = true;
     }
 
-    /// Acquire an image from the swapchain, blit the latest video frame into
-    /// it, and release it.  Must be called once per frame (not per eye).
+    /// If there is a new video frame, acquire an image from the swapchain, blit
+    /// the frame into it, and release it.  Otherwise do nothing: the runtime keeps
+    /// showing the last released image.  Call once per frame (not per eye).
     pub fn update(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        if !self.needs_copy { return; }
         let Ok(idx) = self.swapchain.acquire_image() else { return };
         if self.swapchain.wait_image(xr::Duration::INFINITE).is_err() { return; }
         let view = self.textures[idx as usize].create_view(&Default::default());
         self.blit.blit(&view, device, queue);
-        let _ = self.swapchain.release_image();
+        if self.swapchain.release_image().is_ok() {
+            self.needs_copy = false;
+        }
     }
 
     // ── layer parameter helpers ───────────────────────────────────────────────
