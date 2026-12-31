@@ -1,9 +1,10 @@
 use bytemuck::{Pod, Zeroable};
-use glam::Mat4;
+use glam::{Mat4, Vec3};
 use wgpu::util::DeviceExt;
 
 use crate::ui::settings::{Projection, StereoLayout, VideoMode, VideoSettings};
 use crate::video::texture::VideoTexture;
+use crate::video_layer::{flat_screen_size, image_rect};
 
 // ── GPU types ──────────────────────────────────────────────────────────────
 
@@ -75,24 +76,15 @@ struct Vertex {
     uv: [f32; 2],
 }
 
-fn build_quad(aspect: f32) -> [Vertex; 6] {
-    // A flat quad 3.2 m wide, 2.5 m in front of the origin.
-    // Y-up, -Z forward (OpenXR stage space).
-    // Centered at eye level: cy = hh so that the vertical midpoint sits at
-    // approximately standing eye height above the stage floor.
-    let hw = 1.6_f32;
-    let hh = hw / aspect;
-    let cy = hh;      // shift up so center is at eye level
-    let z  = -2.5_f32;
-    [
-        Vertex { position: [-hw, cy + hh, z], uv: [0.0, 0.0] },
-        Vertex { position: [-hw, cy - hh, z], uv: [0.0, 1.0] },
-        Vertex { position: [ hw, cy + hh, z], uv: [1.0, 0.0] },
-        Vertex { position: [ hw, cy + hh, z], uv: [1.0, 0.0] },
-        Vertex { position: [-hw, cy - hh, z], uv: [0.0, 1.0] },
-        Vertex { position: [ hw, cy - hh, z], uv: [1.0, 1.0] },
-    ]
-}
+/// A 1×1 quad centred on the origin.  `render_eye` scales and places it.
+const UNIT_QUAD: [Vertex; 6] = [
+    Vertex { position: [-0.5,  0.5, 0.0], uv: [0.0, 0.0] },
+    Vertex { position: [-0.5, -0.5, 0.0], uv: [0.0, 1.0] },
+    Vertex { position: [ 0.5,  0.5, 0.0], uv: [1.0, 0.0] },
+    Vertex { position: [ 0.5,  0.5, 0.0], uv: [1.0, 0.0] },
+    Vertex { position: [-0.5, -0.5, 0.0], uv: [0.0, 1.0] },
+    Vertex { position: [ 0.5, -0.5, 0.0], uv: [1.0, 1.0] },
+];
 
 // ── VideoRenderer ──────────────────────────────────────────────────────────
 
@@ -109,6 +101,8 @@ pub struct VideoRenderer {
     params_bind_group:  wgpu::BindGroup,
     /// 0 = BGRA, 1 = NV12.  Set by `set_texture`.
     pixel_fmt:          u32,
+    video_width:        u32,
+    video_height:       u32,
 }
 
 impl VideoRenderer {
@@ -300,11 +294,9 @@ impl VideoRenderer {
         });
 
         // ── quad vertex buffer ────────────────────────────────────────────
-        let aspect = video_width as f32 / video_height.max(1) as f32;
-        let verts = build_quad(aspect);
         let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("video_quad_vbuf"),
-            contents: bytemuck::cast_slice(&verts),
+            contents: bytemuck::cast_slice(&UNIT_QUAD),
             usage: wgpu::BufferUsages::VERTEX,
         });
 
@@ -320,6 +312,8 @@ impl VideoRenderer {
             params_buffer,
             params_bind_group,
             pixel_fmt: 0,
+            video_width,
+            video_height,
         }
     }
 
@@ -366,9 +360,17 @@ impl VideoRenderer {
             VideoMode::View180 | VideoMode::View360
         );
 
+        // The flat screen is 2.5 m straight ahead of the viewer.
+        let model_view = if use_direction_shader { view } else {
+            let (_, _, w, h) = image_rect(self.video_width, self.video_height, settings.stereo, eye);
+            let (width, height) = flat_screen_size(w as f32 / h.max(1) as f32, settings.zoom);
+            view * Mat4::from_translation(Vec3::new(0.0, 0.0, -2.5))
+                * Mat4::from_scale(Vec3::new(width, height, 1.0))
+        };
+
         let cam = CameraUniform {
             projection: projection.to_cols_array_2d(),
-            view: view.to_cols_array_2d(),
+            view: model_view.to_cols_array_2d(),
         };
         queue.write_buffer(&self.camera_buffer, 0, bytemuck::bytes_of(&cam));
 

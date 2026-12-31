@@ -11,7 +11,7 @@ use crate::ui::panel::PanelRenderer;
 use crate::ui::settings::{SettingsActions, VideoSettings, draw as settings_draw};
 use crate::video::texture::VideoTexture;
 use crate::video_layer::{
-    VideoSwapchain, EffectiveLayerMode, effective_mode,
+    VideoSwapchain, EffectiveLayerMode, effective_mode, flat_screen_size,
     zoom_angles,
 };
 use crate::video_renderer::VideoRenderer;
@@ -886,10 +886,7 @@ impl VrContext {
                 vprintln!("XR: video layer mode={:?} n={n} mode_setting={:?}", mode, vs.mode);
             }
 
-            // Physical screen dimensions (meters).
-            let screen_w    = 3.2_f32;
             let disp_aspect = sc.display_aspect(vs);
-            let screen_h    = screen_w / disp_aspect;
             let zoom        = vs.zoom.max(0.1);
 
             // ── fill layer structs ────────────────────────────────────────────
@@ -898,30 +895,13 @@ impl VrContext {
                 let sub     = sc.sub_image(vs, i);
                 match mode {
                     EffectiveLayerMode::Quad => {
-                        // Cap portrait videos so they are never taller in world
-                        // space than a 16:9 landscape video at the same width.
-                        // A 16:9 source gives screen_h = 3.2 / (16/9) = 1.8 m.
-                        // A 9:16 source would give screen_h = 3.2 / (9/16) = 5.7 m.
-                        // Instead we scale both axes down to keep screen_h = 1.8 m,
-                        // giving a 1.0 m × 1.8 m panel — the correct aspect ratio,
-                        // just smaller.
-                        const REF_ASPECT: f32 = 16.0 / 9.0;
-                        let max_h = screen_w / REF_ASPECT;
-                        let (w, h) = if screen_h > max_h {
-                            let scale = max_h / screen_h;
-                            (screen_w * scale, max_h)
-                        } else {
-                            (screen_w, screen_h)
-                        };
+                        let (width, height) = flat_screen_size(disp_aspect, zoom);
                         quad_layers[i] = xr::CompositionLayerQuad::new()
                             .space(stage)
                             .eye_visibility(eye_vis)
                             .sub_image(sub)
                             .pose(oriented_pose(self.base_head_pos, 2.5, self.base_orientation))
-                            .size(xr::Extent2Df {
-                                width:  w * zoom,
-                                height: h * zoom,
-                            });
+                            .size(xr::Extent2Df { width, height });
                     }
                     EffectiveLayerMode::Cylinder => {
                         let central_angle = std::f32::consts::PI * 2.0 / 3.0 * zoom; // 120°*zoom

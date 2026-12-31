@@ -379,6 +379,18 @@ pub fn image_rect(
     (ox as i32, oy as i32, ew as i32, eh as i32)
 }
 
+/// Size in metres of the flat screen, for a video whose eye images have this aspect ratio.
+///
+/// The screen is 3.2 m wide.  Portrait videos are scaled down to be no taller than a
+/// 16:9 video, which is 1.8 m; otherwise a 9:16 video would be 5.7 m tall.
+pub fn flat_screen_size(aspect: f32, zoom: f32) -> (f32, f32) {
+    const WIDTH: f32 = 3.2;
+    const MAX_HEIGHT: f32 = WIDTH * 9.0 / 16.0;
+    let height = (WIDTH / aspect).min(MAX_HEIGHT);
+    let zoom = zoom.max(0.1);
+    (height * aspect * zoom, height * zoom)
+}
+
 /// Apply zoom to equirect angles: zoom=1 → full range, zoom=2 → half range.
 pub fn zoom_angles(base_h: f32, base_v_up: f32, base_v_dn: f32, zoom: f32) -> (f32, f32, f32) {
     let z = zoom.max(0.1);
@@ -386,13 +398,14 @@ pub fn zoom_angles(base_h: f32, base_v_up: f32, base_v_dn: f32, zoom: f32) -> (f
 }
 
 /// Determines whether to use the XR layer path for these settings.
-/// Returns false for fisheye (always shader) and for equirect 180/360 when the
+/// Flat modes always use a layer; the projection setting doesn't affect them.
+/// Returns false for fisheye 180/360 (always shader) and for equirect 180/360 when the
 /// runtime doesn't support `XR_KHR_composition_layer_equirect2` (shader sphere fallback).
 pub fn use_xr_layer(settings: &VideoSettings, has_equirect2: bool) -> bool {
     use crate::ui::settings::Projection;
-    if matches!(settings.proj, Projection::Fisheye) { return false; }
     match settings.mode {
-        VideoMode::View180 | VideoMode::View360 => has_equirect2,
+        VideoMode::View180 | VideoMode::View360 =>
+            has_equirect2 && !matches!(settings.proj, Projection::Fisheye),
         _ => true, // Flat2D, Curved2D, Sbs3D always via XR layer
     }
 }
