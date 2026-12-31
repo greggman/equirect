@@ -384,6 +384,10 @@ fn av1_is_10bit(media_type: &windows::Win32::Media::MediaFoundation::IMFMediaTyp
 /// otherwise they arrive late, together with the next one, and one is never shown.
 const READ_AHEAD: usize = 3;
 
+/// While decoding from a keyframe to the target of a seek, show the keyframe if it
+/// is more than this far before the target.  Any closer and the wait is short.
+const SEEK_PREVIEW_MIN_US: u64 = 500_000;
+
 /// What one `ReadSample` call returned.
 #[derive(Default)]
 struct ReadResult {
@@ -1051,6 +1055,7 @@ fn open_and_decode(
     let mut was_paused = false;
     // When Some(us), decode frames without displaying/pacing until pts_us >= us.
     let mut seek_until_us: Option<u64> = None;
+    let mut first_after_seek = false; // the next frame is the first since a seek request
     // Timestamp of last A/V sync correction seek; prevents rapid re-triggering.
     let mut last_av_correction: Option<Instant> = None;
     // Frame timing accumulators (verbose mode).
@@ -1084,6 +1089,7 @@ fn open_and_decode(
                 read_ahead.clear();
                 wall_start = None;
                 seek_until_us = Some(us);
+                first_after_seek = true;
                 decode_one = true; // show the seeked frame even if paused
                 // Mute audio until the new wall clock is established at the
                 // seek target frame, preventing stale/early audio from playing.
@@ -1222,7 +1228,12 @@ fn open_and_decode(
         current_pts_us.store(pts_us, Ordering::Relaxed);
 
         // ── seek catch-up: skip pacing and display until we reach target ──
-        if let Some(until) = seek_until_us {
+        // Keyframes can be seconds apart, so this can take a while.  Show the first
+        // frame (the keyframe) meanwhile, unless the target is close.
+        let is_first = std::mem::take(&mut first_after_seek);
+        let is_preview = seek_until_us
+            .is_some_and(|until| is_first && pts_us + SEEK_PREVIEW_MIN_US < until);
+        if let Some(until) = seek_until_us.filter(|_| !is_preview) {
             if pts_us < until {
                 // Still catching up — decode without displaying or sleeping.
                 continue 'decode;
@@ -1260,7 +1271,7 @@ fn open_and_decode(
         // ── read ahead ─────────────────────────────────────────────────────
         // After the conversion, which would otherwise queue behind these decodes.
         let t_read0 = Instant::now();
-        if !read_until(&reader, FIRST_VIDEO, &mut read_ahead, READ_AHEAD) {
+        if !is_preview && !read_until(&reader, FIRST_VIDEO, &mut read_ahead, READ_AHEAD) {
             break 'decode;
         }
         read_time += t_read0.elapsed();
@@ -1268,6 +1279,8 @@ fn open_and_decode(
         // ── speed-adjusted pacing ──────────────────────────────────────────
         let speed = SPEEDS[speed_index.load(Ordering::Relaxed) as usize];
         match wall_start {
+            // Show it now.  The clock starts at the seek target.
+            _ if is_preview => {}
             None => {
                 // After opening or seeking, the first frame can take tens of
                 // milliseconds.  Start the clock once it's ready, or the frames
@@ -1378,7 +1391,9 @@ fn open_and_decode(
         }
         // Cleared only now: a seek decodes from the keyframe before its target, so
         // it can take many frames to reach the one to show.
-        decode_one = false;
+        if !is_preview {
+            decode_one = false;
+        }
     }
 
     Ok(())
