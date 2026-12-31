@@ -1,14 +1,130 @@
 use std::collections::VecDeque;
 use std::f32::consts::PI;
 use std::sync::{
-    Arc,
-    atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+    Arc, Mutex,
+    atomic::{AtomicBool, AtomicU32, Ordering},
     mpsc::Receiver,
 };
+use std::time::Instant;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use crate::vprintln;
 
 use crate::ui::control_bar::SPEEDS;
+
+// ── A/V sync ─────────────────────────────────────────────────────────────────
+
+/// The video position at a moment in time, and how fast it advances.
+#[derive(Clone, Copy)]
+struct VideoClock {
+    pts_us: i64,
+    start:  Instant,
+    speed:  f32,
+}
+
+impl VideoClock {
+    fn now_us(&self) -> i64 {
+        self.pts_us + (self.start.elapsed().as_micros() as f64 * self.speed as f64) as i64
+    }
+}
+
+#[derive(Default)]
+struct SeekState {
+    /// Goes up with every seek.  Audio from before the latest seek is discarded.
+    generation: u64,
+    /// Where the audio decoder must seek to, until it picks that up.
+    target_us:  Option<u64>,
+}
+
+/// How the video thread, which is in charge of timing, controls the audio.
+#[derive(Default)]
+pub struct AudioSync {
+    seek:  Mutex<SeekState>,
+    clock: Mutex<Option<VideoClock>>,
+}
+
+impl AudioSync {
+    /// Play audio from `target_us` on, once the clock is running.
+    pub fn seek(&self, target_us: u64) {
+        let mut seek = self.seek.lock().unwrap();
+        seek.generation += 1;
+        seek.target_us = Some(target_us);
+    }
+
+    /// The video is at `pts_us` now and advancing: play the audio that belongs to it.
+    pub fn start_clock(&self, pts_us: i64, speed: f32) {
+        *self.clock.lock().unwrap() = Some(VideoClock { pts_us, start: Instant::now(), speed });
+    }
+
+    /// The video isn't advancing: be silent.
+    pub fn stop_clock(&self) {
+        *self.clock.lock().unwrap() = None;
+    }
+
+    /// For the audio decoder: the seek to do, if any, as (generation, target).
+    pub fn take_seek(&self) -> Option<(u64, u64)> {
+        let mut seek = self.seek.lock().unwrap();
+        seek.target_us.take().map(|target| (seek.generation, target))
+    }
+}
+
+/// Decoded audio on its way to the output.
+pub struct AudioChunk {
+    pub generation: u64,
+    pub pts_us:     i64,
+    /// Interleaved, in the file's channel count.
+    pub samples:    Vec<f32>,
+}
+
+/// Reads samples from the audio decoder, keeping track of their timestamps.
+struct AudioSource {
+    rx:         Receiver<AudioChunk>,
+    rate:       u32,
+    ch:         usize,
+    generation: u64,
+    chunk:      Option<AudioChunk>,
+    offset:     usize, // samples already taken from `chunk`
+}
+
+impl AudioSource {
+    fn new(rx: Receiver<AudioChunk>, rate: u32, ch: usize) -> Self {
+        Self { rx, rate, ch, generation: 0, chunk: None, offset: 0 }
+    }
+
+    /// The chunk to read from next, skipping any from before the latest seek.
+    fn current(&mut self) -> Option<&AudioChunk> {
+        while !self.chunk.as_ref()
+            .is_some_and(|c| c.generation >= self.generation && self.offset < c.samples.len())
+        {
+            self.offset = 0;
+            self.chunk = self.rx.try_recv().ok();
+            self.chunk.as_ref()?;
+        }
+        self.chunk.as_ref()
+    }
+
+    fn next(&mut self) -> Option<f32> {
+        self.current()?;
+        let sample = self.chunk.as_ref()?.samples[self.offset];
+        self.offset += 1;
+        Some(sample)
+    }
+
+    /// Timestamp of the next sample, or `None` if none has been decoded yet.
+    fn position_us(&mut self) -> Option<i64> {
+        let pts_us = self.current()?.pts_us;
+        Some(pts_us + (self.offset / self.ch) as i64 * 1_000_000 / self.rate as i64)
+    }
+
+    /// Discard decoded audio from before `target_us`.
+    fn skip_to(&mut self, target_us: i64) {
+        while let Some(position) = self.position_us() {
+            let frames = (target_us - position) * self.rate as i64 / 1_000_000;
+            if frames <= 0 { break; }
+            let left = self.chunk.as_ref().map_or(0, |c| c.samples.len() - self.offset);
+            self.offset += left.min((frames as usize).saturating_mul(self.ch));
+        }
+    }
+}
 
 // ── OLA time-stretcher ────────────────────────────────────────────────────────
 
@@ -106,15 +222,20 @@ impl Ola {
         }
     }
 
-    /// Fill `output` (interleaved) with time-stretched audio from `rx`.
-    fn fill(&mut self, output: &mut [f32], rx: &Receiver<f32>, speed: f32) {
-        // Pull from rx up to a bounded lookahead (~4 frames) so in_buf
+    /// Input frames taken from the source but not played yet.
+    fn buffered(&self) -> f64 {
+        self.in_buf.len() as f64 / self.ch as f64 - self.in_pos
+    }
+
+    /// Fill `output` (interleaved) with time-stretched audio from `source`.
+    fn fill(&mut self, output: &mut [f32], source: &mut AudioSource, speed: f32) {
+        // Pull from source up to a bounded lookahead (~4 frames) so in_buf
         // doesn't grow unboundedly as the decoder feeds at 1× rate.
         let target = 4 * self.frame_sz * self.ch;
         while self.in_buf.len() < target {
-            match rx.try_recv() {
-                Ok(s)  => self.in_buf.push_back(s),
-                Err(_) => break,
+            match source.next() {
+                Some(s) => self.in_buf.push_back(s),
+                None    => break,
             }
         }
 
@@ -151,7 +272,10 @@ impl LinearResampler {
 
     fn reset(&mut self) { self.buf.clear(); self.pos = 0.0; }
 
-    fn fill(&mut self, output: &mut [f32], rx: &Receiver<f32>) {
+    /// Input frames taken from the source but not played yet.
+    fn buffered(&self) -> f64 { self.buf.len() as f64 / self.ch as f64 - self.pos }
+
+    fn fill(&mut self, output: &mut [f32], source: &mut AudioSource) {
         let ch = self.ch;
         let frames_out = output.len() / ch;
         for i in 0..frames_out {
@@ -159,7 +283,7 @@ impl LinearResampler {
             let i1   = i0 + 1;
             let frac = (self.pos - i0 as f64) as f32;
             while self.buf.len() < (i1 + 1) * ch {
-                for _ in 0..ch { self.buf.push_back(rx.try_recv().unwrap_or(0.0)); }
+                for _ in 0..ch { self.buf.push_back(source.next().unwrap_or(0.0)); }
             }
             for c in 0..ch {
                 let s0 = self.buf[i0 * ch + c];
@@ -261,18 +385,14 @@ pub struct AudioPlayer {
 }
 
 impl AudioPlayer {
-    /// Start audio playback.  `rx` receives float32 interleaved PCM samples.
-    /// `flush_gen` is incremented on every seek so stale buffered audio is
-    /// discarded immediately.
+    /// Start audio playback, following the clock in `sync`.
     pub fn start(
-        rx: Receiver<f32>,
+        rx: Receiver<AudioChunk>,
         sample_rate: u32,
         channels: u16,
         paused: Arc<AtomicBool>,
         speed_index: Arc<AtomicU32>,
-        flush_gen: Arc<AtomicU64>,
-        audio_started: Arc<AtomicBool>,
-        current_pts_us: Arc<AtomicU64>,
+        sync: Arc<AudioSync>,
     ) -> Option<Self> {
         let host   = cpal::default_host();
         let device = host.default_output_device()?;
@@ -301,53 +421,34 @@ impl AudioPlayer {
             buffer_size: cpal::BufferSize::Default,
         };
 
-        let mut last_flush = flush_gen.load(Ordering::Relaxed);
         let mut last_idx   = 0_usize;
         let mut ola        = Ola::new(channels as usize);
         let mut linear     = LinearResampler::new(file_sr, device_sr, channels as usize);
 
-        // A/V sync tracking (frames = per-channel sample count).
         let ch            = channels as usize;
         let out_ch        = device_ch as usize;
         let mixer         = ChannelMixer::new(ch, out_ch);
         let mut file_buf: Vec<f32> = Vec::new(); // file's channels, before mixing
+        let mut source    = AudioSource::new(rx, file_sr, ch);
+        let mut synced_to: Option<Instant> = None; // start of the clock last lined up with
+        let mut aligning  = false;
         let log_interval  = device_sr as u64 * 5; // log every 5 s of playback
         let mut frames_played: u64  = 0;
         let mut next_log_at: u64    = log_interval;
         let mut underruns: u32      = 0;
         let mut first_callback      = true;
-        // Absolute video PTS at the time of the last flush, used to compute
-        // the true audio clock: audio_pts = audio_clock_origin + frames_played/sr.
-        let mut audio_clock_origin: u64 = 0;
 
         let stream = device
             .build_output_stream(
                 &config,
                 move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
-                    // ── seek / unpause flush ─────────────────────────────────
-                    let cur = flush_gen.load(Ordering::Relaxed);
-                    if cur != last_flush {
-                        let mut drained = 0u32;
-                        while rx.try_recv().is_ok() { drained += 1; }
-                        audio_clock_origin = current_pts_us.load(Ordering::Relaxed);
-                        vprintln!("Audio: flush gen={cur} drained={drained} samples ({:.1} ms)  origin={:.3}s",
-                            drained as f64 / (ch as f64 * device_sr as f64) * 1000.0,
-                            audio_clock_origin as f64 / 1_000_000.0);
-                        last_flush = cur;
-                        ola.reset();
-                        linear.reset();
-                        frames_played = 0;
-                        next_log_at   = log_interval;
-                        underruns     = 0;
-                        for s in data.iter_mut() { *s = 0.0; }
+                    // Silent while paused, seeking, or waiting for the first frame.
+                    // Buffered audio is kept, as it's needed again after a pause.
+                    let clock = *sync.clock.lock().unwrap();
+                    let Some(clock) = clock.filter(|_| !paused.load(Ordering::Relaxed)) else {
+                        data.fill(0.0);
                         return;
-                    }
-
-                    // ── wait for video first frame ───────────────────────────
-                    if !audio_started.load(Ordering::Acquire) {
-                        for s in data.iter_mut() { *s = 0.0; }
-                        return;
-                    }
+                    };
 
                     // ── first-callback diagnostics ───────────────────────────
                     if first_callback {
@@ -356,15 +457,6 @@ impl AudioPlayer {
                             "Audio: cpal buffer = {} samples ({} frames at {device_sr} Hz  {out_ch} ch)",
                             data.len(), data.len() / out_ch,
                         );
-                    }
-
-                    // ── pause ────────────────────────────────────────────────
-                    // Do NOT drain the channel here; the audio decode thread is
-                    // already paused, so the buffer holds the audio we'll need
-                    // on unpause.  (Draining caused the thread to race ahead.)
-                    if paused.load(Ordering::Relaxed) {
-                        for s in data.iter_mut() { *s = 0.0; }
-                        return;
                     }
 
                     let frames = data.len() / out_ch;
@@ -378,26 +470,64 @@ impl AudioPlayer {
                     if idx != 0 && last_idx == 0 { linear.reset(); }
                     last_idx = idx;
 
+                    // ── line the audio up with the video ─────────────────────
+                    let generation = sync.seek.lock().unwrap().generation;
+                    if generation != source.generation {
+                        source.generation = generation;
+                        ola.reset();
+                        linear.reset();
+                    }
+                    let video_us = clock.now_us();
+                    let buffered = if idx == 0 { linear.buffered() } else { ola.buffered() };
+                    let ahead_us = source.position_us().map(|position| {
+                        position - (buffered * 1e6 / file_sr as f64) as i64 - video_us
+                    });
+                    // Be strict when the video (re)starts.  Later, only fix clear errors
+                    // such as after running out of data, since fixing them is audible.
+                    let new_clock = synced_to != Some(clock.start);
+                    let limit_us  = if new_clock { 15_000 } else { 100_000 };
+                    if ahead_us.map_or(new_clock, |ahead| ahead.abs() > limit_us) {
+                        aligning = true;
+                    }
+                    synced_to = Some(clock.start);
+                    if aligning {
+                        ola.reset();
+                        linear.reset();
+                        source.skip_to(video_us);
+                        // If the audio is still ahead, or not there yet, wait for it.
+                        let half_buffer_us = frames as i64 * 500_000 / device_sr as i64;
+                        let ready = source.position_us()
+                            .is_some_and(|position| position - video_us <= half_buffer_us);
+                        if !ready {
+                            data.fill(0.0);
+                            return;
+                        }
+                        aligning = false;
+                        vprintln!("Audio: lined up with video at {:.3}s (was {} ms ahead)",
+                            video_us as f64 / 1e6,
+                            ahead_us.map_or("?".into(), |a| (a / 1000).to_string()));
+                    }
+
                     if idx == 0 {
                         if device_sr == file_sr {
                             // ── 1× pass-through, rates match ─────────────────
                             let mut underran = false;
                             for s in file_buf.iter_mut() {
-                                match rx.try_recv() {
-                                    Ok(v)  => *s = v,
-                                    Err(_) => { *s = 0.0; underran = true; }
+                                match source.next() {
+                                    Some(v) => *s = v,
+                                    None    => { *s = 0.0; underran = true; }
                                 }
                             }
                             if underran { underruns += 1; }
                         } else {
                             // ── 1× with sample-rate conversion ───────────────
-                            linear.fill(&mut file_buf, &rx);
+                            linear.fill(&mut file_buf, &mut source);
                         }
                     } else {
                         // ── slow-motion OLA (fold resample ratio into speed) ──
                         let speed = SPEEDS[idx.min(SPEEDS.len() - 1)]
                             * (file_sr as f32 / device_sr as f32);
-                        ola.fill(&mut file_buf, &rx, speed);
+                        ola.fill(&mut file_buf, &mut source, speed);
                     }
                     mixer.mix(&file_buf, data);
 
@@ -405,16 +535,10 @@ impl AudioPlayer {
                     frames_played += frames as u64;
                     if frames_played >= next_log_at {
                         next_log_at += log_interval;
-                        let elapsed_us = frames_played * 1_000_000 / device_sr as u64;
-                        let audio_pts_us = audio_clock_origin + elapsed_us;
-                        let video_pts_us = current_pts_us.load(Ordering::Relaxed);
-                        let drift_ms =
-                            (video_pts_us as i64 - audio_pts_us as i64) / 1_000;
                         vprintln!(
-                            "A/V sync: audio={:.3}s  video={:.3}s  drift={:+}ms  underruns={underruns}",
-                            audio_pts_us as f64 / 1_000_000.0,
-                            video_pts_us as f64 / 1_000_000.0,
-                            drift_ms,
+                            "A/V sync: video={:.3}s  audio ahead={}  underruns={underruns}",
+                            video_us as f64 / 1e6,
+                            ahead_us.map_or("no audio".into(), |a| format!("{:+}ms", a / 1000)),
                         );
                         underruns = 0;
                     }
@@ -474,5 +598,32 @@ mod tests {
                 assert!(out.iter().all(|&s| s <= 1.0001), "{ch_in}→{ch_out}: {out:?}");
             }
         }
+    }
+
+    fn source(chunks: &[(u64, i64, &[f32])]) -> AudioSource {
+        let (tx, rx) = std::sync::mpsc::channel();
+        for &(generation, pts_us, samples) in chunks {
+            tx.send(AudioChunk { generation, pts_us, samples: samples.to_vec() }).unwrap();
+        }
+        AudioSource::new(rx, 1000, 2) // 1 frame = 1 ms = 2 samples
+    }
+
+    #[test]
+    fn audio_from_before_a_seek_is_discarded() {
+        let mut s = source(&[(0, 0, &[1.0; 4]), (0, 2_000, &[1.0; 4]), (1, 50_000, &[2.0; 4])]);
+        assert_eq!(s.next(), Some(1.0));
+        s.generation = 1;
+        assert_eq!(s.position_us(), Some(50_000));
+        assert_eq!(s.next(), Some(2.0));
+    }
+
+    #[test]
+    fn skipping_crosses_chunks_and_stops_on_time() {
+        let mut s = source(&[(0, 0, &[1.0; 4]), (0, 2_000, &[2.0, 3.0, 4.0, 5.0])]);
+        s.skip_to(3_000);
+        assert_eq!(s.position_us(), Some(3_000));
+        assert_eq!((s.next(), s.next(), s.next()), (Some(4.0), Some(5.0), None));
+        s.skip_to(9_000); // nothing left: must not hang
+        assert_eq!(s.position_us(), None);
     }
 }

@@ -1,4 +1,5 @@
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use crate::audio::{AudioChunk, AudioSync};
 use crate::vprintln;
 use std::os::windows::io::{FromRawHandle as _, OwnedHandle};
 use std::collections::VecDeque;
@@ -73,10 +74,6 @@ pub struct VideoDecoder {
     pub loop_end_us: Arc<AtomicU64>,
     /// Write a microsecond target here to request a seek.
     pub seek_request: Arc<Mutex<Option<u64>>>,
-    /// Audio seek target in microseconds; u64::MAX means no seek pending.
-    pub audio_seek: Arc<AtomicU64>,
-    /// Incremented on every seek so the cpal callback flushes stale buffered audio.
-    pub audio_flush_gen: Arc<AtomicU64>,
     pub width: u32,
     pub height: u32,
     /// NT handles for the D3D11-shared BGRA output textures, indexed by
@@ -118,14 +115,11 @@ impl VideoDecoder {
         let loop_start_us   = Arc::new(AtomicU64::new(0));
         let loop_end_us     = Arc::new(AtomicU64::new(0));
         let seek_request    = Arc::new(Mutex::new(None::<u64>));
-        let audio_seek      = Arc::new(AtomicU64::new(u64::MAX));
-        let audio_flush_gen = Arc::new(AtomicU64::new(0));
-        let audio_started   = Arc::new(AtomicBool::new(false));
+        let audio_sync      = Arc::new(AudioSync::default());
         let stop            = Arc::new(AtomicBool::new(false));
 
-        // Bounded channel: ~2 seconds of float32 stereo audio at 48 kHz.
-        let (audio_tx, audio_rx) =
-            std::sync::mpsc::sync_channel::<f32>(48_000 * 2 * 2);
+        // Bounded channel: 2-3 seconds for the usual ~20 ms chunks.
+        let (audio_tx, audio_rx) = std::sync::mpsc::sync_channel::<AudioChunk>(128);
         let (audio_fmt_tx, audio_fmt_rx) =
             std::sync::mpsc::channel::<Option<(u32, u16)>>();
 
@@ -136,16 +130,12 @@ impl VideoDecoder {
         let lps_start_c  = Arc::clone(&loop_start_us);
         let lps_end_c    = Arc::clone(&loop_end_us);
         let seek_c       = Arc::clone(&seek_request);
-        let vid_audio_seek    = Arc::clone(&audio_seek);
-        let vid_audio_flush   = Arc::clone(&audio_flush_gen);
-        let vid_audio_started = Arc::clone(&audio_started);
+        let vid_audio_sync = Arc::clone(&audio_sync);
 
         // Clone source string before moving it into the video thread.
         let audio_source    = source.clone();
         let audio_paused    = Arc::clone(&paused);
-        let audio_speed     = Arc::clone(&speed_index);
-        let audio_seek_c    = Arc::clone(&audio_seek);
-        let audio_flush_c   = Arc::clone(&audio_flush_gen);
+        let audio_sync_c    = Arc::clone(&audio_sync);
         let stop_video      = Arc::clone(&stop);
         let stop_audio      = Arc::clone(&stop);
 
@@ -156,7 +146,7 @@ impl VideoDecoder {
                     source, init_tx, latest_clone,
                     pts_c, pau_c, spd_c,
                     lps_c, lps_start_c, lps_end_c, seek_c,
-                    vid_audio_seek, vid_audio_flush, vid_audio_started, stop_video,
+                    vid_audio_sync, stop_video,
                 )
             })?;
 
@@ -165,7 +155,7 @@ impl VideoDecoder {
             .spawn(move || {
                 audio_decode_thread(
                     audio_source, audio_fmt_tx, audio_tx,
-                    audio_paused, audio_speed, audio_seek_c, audio_flush_c, stop_audio,
+                    audio_paused, audio_sync_c, stop_audio,
                 )
             })?;
 
@@ -183,9 +173,7 @@ impl VideoDecoder {
                     audio_rx, sr, ch,
                     Arc::clone(&paused),
                     Arc::clone(&speed_index),
-                    Arc::clone(&audio_flush_gen),
-                    Arc::clone(&audio_started),
-                    Arc::clone(&current_pts_us),
+                    Arc::clone(&audio_sync),
                 )
             });
 
@@ -200,8 +188,6 @@ impl VideoDecoder {
             loop_start_us,
             loop_end_us,
             seek_request,
-            audio_seek,
-            audio_flush_gen,
             width,
             height,
             gpu_bgra_handles,
@@ -233,9 +219,7 @@ fn decode_thread(
     loop_start_us:   Arc<AtomicU64>,
     loop_end_us:     Arc<AtomicU64>,
     seek_request:    Arc<Mutex<Option<u64>>>,
-    audio_seek:      Arc<AtomicU64>,
-    audio_flush_gen: Arc<AtomicU64>,
-    audio_started:   Arc<AtomicBool>,
+    audio_sync:      Arc<AudioSync>,
     stop:            Arc<AtomicBool>,
 ) {
     use windows::Win32::Media::MediaFoundation::*;
@@ -256,7 +240,7 @@ fn decode_thread(
             source, init_tx, &latest,
             &current_pts_us, &paused, &speed_index,
             &loop_state, &loop_start_us, &loop_end_us, &seek_request,
-            &audio_seek, &audio_flush_gen, &audio_started, &stop,
+            &audio_sync, &stop,
         ) {
             Ok(()) => {}
             Err(e) => eprintln!("Video decoder error: {e}"),
@@ -864,9 +848,7 @@ fn open_and_decode(
     loop_start_us:   &Arc<AtomicU64>,
     loop_end_us:     &Arc<AtomicU64>,
     seek_request:    &Arc<Mutex<Option<u64>>>,
-    audio_seek:      &Arc<AtomicU64>,
-    audio_flush_gen: &Arc<AtomicU64>,
-    audio_started:   &Arc<AtomicBool>,
+    audio_sync:      &AudioSync,
     stop:            &Arc<AtomicBool>,
 ) -> Result<()> {
     use windows::Win32::Media::MediaFoundation::*;
@@ -1055,6 +1037,9 @@ fn open_and_decode(
     let mut was_paused = false;
     // When Some(us), decode frames without displaying/pacing until pts_us >= us.
     let mut seek_until_us: Option<u64> = None;
+    // For `seek_until_us` after looping: show the next frame, whichever it is, and
+    // sync the audio to it.
+    const SEEK_ANY: Option<u64> = Some(0);
     let mut first_after_seek = false; // the next frame is the first since a seek request
     // Timestamp of last A/V sync correction seek; prevents rapid re-triggering.
     let mut last_av_correction: Option<Instant> = None;
@@ -1093,7 +1078,7 @@ fn open_and_decode(
                 decode_one = true; // show the seeked frame even if paused
                 // Mute audio until the new wall clock is established at the
                 // seek target frame, preventing stale/early audio from playing.
-                audio_started.store(false, Ordering::Release);
+                audio_sync.stop_clock();
             }
         }
 
@@ -1109,6 +1094,8 @@ fn open_and_decode(
         // ── pause ──────────────────────────────────────────────────────────
         if paused.load(Ordering::Relaxed) && !decode_one {
             was_paused = true;
+            // Every time, as showing a frame while paused starts the clock.
+            audio_sync.stop_clock();
             thread::sleep(Duration::from_millis(5));
             continue 'decode;
         }
@@ -1122,7 +1109,6 @@ fn open_and_decode(
         if was_paused && !paused.load(Ordering::Relaxed) {
             was_paused = false;
             wall_start = None;
-            audio_started.store(false, Ordering::Release);
             vprintln!("Video: unpaused — resetting wall clock pacing");
         }
 
@@ -1160,11 +1146,9 @@ fn open_and_decode(
                     break 'decode;
                 }
             }
-            // Sync audio to the same loop point.
-            audio_seek.store(seek_to, Ordering::Relaxed);
-            audio_flush_gen.fetch_add(1, Ordering::Relaxed);
-            wall_start   = None;
-            seek_until_us = None;
+            audio_sync.stop_clock();
+            wall_start    = None;
+            seek_until_us = SEEK_ANY;
             continue 'decode;
         }
 
@@ -1195,12 +1179,10 @@ fn open_and_decode(
                         break 'decode;
                     }
                 }
-                // Sync audio to the same loop point.
-                audio_seek.store(seek_to, Ordering::Relaxed);
-                audio_flush_gen.fetch_add(1, Ordering::Relaxed);
+                audio_sync.stop_clock();
                 null_sample_streak = 0;
                 wall_start    = None;
-                seek_until_us = None;
+                seek_until_us = SEEK_ANY;
             } else {
                 thread::sleep(Duration::from_millis(1));
             }
@@ -1217,10 +1199,9 @@ fn open_and_decode(
                 let start = loop_start_us.load(Ordering::Relaxed);
                 unsafe { seek_reader_to(&reader, start) };
                 read_ahead.clear();
-                // Sync audio to the loop-start point.
-                audio_seek.store(start, Ordering::Relaxed);
-                audio_flush_gen.fetch_add(1, Ordering::Relaxed);
+                audio_sync.stop_clock();
                 wall_start = None;
+                seek_until_us = SEEK_ANY;
                 continue 'decode;
             }
         }
@@ -1248,8 +1229,7 @@ fn open_and_decode(
             vprintln!("Video: seek landed at {:.3}s (target was {:.3}s) — syncing audio",
                 pts_us as f64 / 1_000_000.0,
                 until as f64 / 1_000_000.0);
-            audio_seek.store(pts_us, Ordering::Relaxed);
-            audio_flush_gen.fetch_add(1, Ordering::Relaxed);
+            audio_sync.seek(pts_us);
         }
 
         // ── start GPU conversion ───────────────────────────────────────────
@@ -1292,7 +1272,7 @@ fn open_and_decode(
                 pts_start = timestamp;
                 // Signal the audio callback that the video clock is now
                 // established — it can start playing from this moment.
-                audio_started.store(true, Ordering::Release);
+                audio_sync.start_clock(timestamp / 10, speed);
             }
             Some(start) => {
                 let pts_elapsed_ns = (timestamp - pts_start).max(0) as u64 * 100;
@@ -1321,9 +1301,7 @@ fn open_and_decode(
                         read_ahead.clear();
                         wall_start = None;
                         seek_until_us = Some(sync_us);
-                        audio_seek.store(sync_us, Ordering::Relaxed);
-                        audio_flush_gen.fetch_add(1, Ordering::Relaxed);
-                        audio_started.store(false, Ordering::Release);
+                        audio_sync.stop_clock();
                         last_av_correction = Some(Instant::now());
                         continue 'decode;
                     }
@@ -1585,11 +1563,9 @@ fn lock_contiguous(
 fn audio_decode_thread(
     source: String,
     format_tx: std::sync::mpsc::Sender<Option<(u32, u16)>>,
-    producer: std::sync::mpsc::SyncSender<f32>,
+    producer: std::sync::mpsc::SyncSender<AudioChunk>,
     paused: Arc<AtomicBool>,
-    speed_index: Arc<AtomicU32>,
-    audio_seek: Arc<AtomicU64>,
-    audio_flush_gen: Arc<AtomicU64>,
+    audio_sync: Arc<AudioSync>,
     stop: Arc<AtomicBool>,
 ) {
     use windows::Win32::Media::MediaFoundation::*;
@@ -1606,7 +1582,7 @@ fn audio_decode_thread(
         }
         match open_and_decode_audio(
             source, &format_tx, &producer,
-            &paused, &speed_index, &audio_seek, &audio_flush_gen, &stop,
+            &paused, &audio_sync, &stop,
         ) {
             Ok(()) => {}
             Err(e) => eprintln!("Audio decoder error: {e}"),
@@ -1619,11 +1595,9 @@ fn audio_decode_thread(
 fn open_and_decode_audio(
     source: String,
     format_tx: &std::sync::mpsc::Sender<Option<(u32, u16)>>,
-    producer: &std::sync::mpsc::SyncSender<f32>,
+    producer: &std::sync::mpsc::SyncSender<AudioChunk>,
     paused: &Arc<AtomicBool>,
-    _speed_index: &Arc<AtomicU32>,
-    audio_seek: &Arc<AtomicU64>,
-    _audio_flush_gen: &Arc<AtomicU64>,
+    audio_sync: &AudioSync,
     stop: &Arc<AtomicBool>,
 ) -> Result<()> {
     use windows::Win32::Media::MediaFoundation::*;
@@ -1631,7 +1605,6 @@ fn open_and_decode_audio(
 
     const FIRST_AUDIO: u32 = 0xFFFF_FFFD; // MF_SOURCE_READER_FIRST_AUDIO_STREAM
     const ALL_STREAMS: u32 = 0xFFFF_FFFE;
-    const NO_SEEK: u64 = u64::MAX;
 
     let wide: Vec<u16> = if source.starts_with("http://") || source.starts_with("https://") {
         source.encode_utf16().chain([0u16]).collect()
@@ -1730,6 +1703,8 @@ fn open_and_decode_audio(
     let mut first_sample_logged  = false;
     let mut total_frames_sent: u64 = 0;
     let mut next_timing_check: u64 = 5 * effective_sr as u64;
+    let mut generation: u64 = 0;
+    let mut at_end = false;
     let mut seek_ts_us: u64 = 0; // PTS at the time of last seek/reset, for relative ratio
     loop {
         if stop.load(Ordering::Relaxed) {
@@ -1745,25 +1720,22 @@ fn open_and_decode_audio(
         }
 
         // Handle seek request from the main thread.
-        let seek_us = audio_seek.load(Ordering::Relaxed);
-        if seek_us != NO_SEEK
-            && audio_seek
-                .compare_exchange(seek_us, NO_SEEK, Ordering::Relaxed, Ordering::Relaxed)
-                .is_ok()
-        {
+        if let Some((seek_generation, seek_us)) = audio_sync.take_seek() {
             vprintln!("Audio: seeking to {:.3}s", seek_us as f64 / 1_000_000.0);
             unsafe { seek_reader_to(&reader, seek_us) };
-            // flush_gen was already bumped by the video thread; the cpal callback will
-            // drain stale samples and reset the A/V sync counters.
+            generation = seek_generation;
+            at_end = false;
             total_frames_sent = 0;
             next_timing_check = 5 * effective_sr as u64;
             seek_ts_us = seek_us;
             first_sample_logged = false;
         }
 
-        // Throttle: if the channel is full, wait for the consumer to catch up.
-        // (sync_channel capacity is the full ~2 s ring; full means we're well ahead.)
-        // We detect fullness by a failed try_send below; no pre-check needed here.
+        // At the end, wait for the video to loop or seek.
+        if at_end {
+            thread::sleep(Duration::from_millis(5));
+            continue;
+        }
 
         // Read next audio sample from MF.
         let mut flags: u32 = 0;
@@ -1787,12 +1759,7 @@ fn open_and_decode_audio(
         }
 
         if flags & 0x04 != 0 {
-            // EOF — seek back to the start and keep filling.  The video decode
-            // thread owns loop synchronisation: it will set audio_seek and bump
-            // audio_flush_gen when it loops, so the cpal callback flushes stale
-            // audio at the correct moment.  Don't flush here — that would drain
-            // samples the cpal thread hasn't played yet.
-            unsafe { seek_reader_to(&reader, 0) };
+            at_end = true;
             continue;
         }
 
@@ -1856,19 +1823,11 @@ fn open_and_decode_audio(
             }
         }
 
-        // Push all floats into the channel, yielding when it is full.
-        for &sample in floats.iter() {
-            // Abort if a seek or stop arrives — don't fill the channel with stale audio.
-            if audio_seek.load(Ordering::Relaxed) != NO_SEEK
-                || stop.load(Ordering::Relaxed)
-            {
-                break;
-            }
-            // Block-send: parks this thread until there is room.
-            // The channel is disconnected only when VideoDecoder is dropped.
-            if producer.send(sample).is_err() {
-                return Ok(()); // consumer gone, shut down
-            }
+        // Blocks while the channel is full.  The player discards this if the video
+        // has seeked in the meantime.
+        let chunk = AudioChunk { generation, pts_us: timestamp / 10, samples: floats };
+        if producer.send(chunk).is_err() {
+            return Ok(()); // consumer gone, shut down
         }
     }
 

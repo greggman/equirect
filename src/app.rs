@@ -755,8 +755,6 @@ impl ApplicationHandler for App {
                     if dec.duration_us > 0 {
                         let target_us = (frac as f64 * dec.duration_us as f64) as u64;
                         *dec.seek_request.lock().unwrap() = Some(target_us);
-                        dec.audio_seek.store(target_us, Ordering::Relaxed);
-                        dec.audio_flush_gen.fetch_add(1, Ordering::Relaxed);
                         let target_secs = target_us as f64 / 1_000_000.0;
                         self.control_bar_state.current_secs = target_secs;
                         self.seek_target_secs = Some(target_secs);
@@ -776,8 +774,6 @@ impl ApplicationHandler for App {
                             .rem_euclid(duration_secs);
                         let target_us = (target_secs * 1_000_000.0) as u64;
                         *dec.seek_request.lock().unwrap() = Some(target_us);
-                        dec.audio_seek.store(target_us, Ordering::Relaxed);
-                        dec.audio_flush_gen.fetch_add(1, Ordering::Relaxed);
                         self.control_bar_state.current_secs = target_secs;
                         self.seek_target_secs = Some(target_secs);
                         self.seek_timeout = Some(
